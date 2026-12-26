@@ -51,6 +51,8 @@ network or process access.
 
 ## Benchmarks
 
+![bpdf benchmarks vs pypdf and pdfplumber](docs/benchmarks.svg)
+
 Wall-clock time of a fresh process, as a script or agent would start it. Medians on an Apple M5 with macOS
 27.2.1, Python 3.14.9, pypdf 7.4.2 and pdfplumber 0.11.11. The first two files ship with macOS in
 `/usr/share/doc/bash`.
