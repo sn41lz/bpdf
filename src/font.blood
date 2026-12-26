@@ -1,0 +1,357 @@
+/// Fonts: what text each character code stands for, and how far it advances.
+namespace pdf
+
+/// Set in `Font.map` when the value is an index into `Font.multi` rather than a code point.
+const MULTI: u32 = 0x80000000
+
+pub struct Font {
+    /// Codes are two bytes wide (Type0) rather than one.
+    pub wide: bool
+    /// Code to code point; 0 is unmapped.
+    map: Vec<u32>
+    /// Texts of codes that stand for several characters.
+    multi: Vec<str>
+    /// Advance widths by code, in thousandths of an em.
+    widths: Vec<f64>
+    default_width: f64
+    pub bold: bool
+    pub mono: bool
+}
+
+/// Fonts loaded so far, shared by every page.
+pub struct FontSet {
+    pub fonts: Vec<Font>
+    by_ref: Map<u64, u64>
+    glyphs: Map<str, u32>
+}
+
+pub fn FontSet.new() -> FontSet { FontSet { fonts: [], by_ref: Map.new(), glyphs: Map.new() } }
+
+/// The index of the font `o` names, loading it on first use.
+pub fn FontSet.load(mut set: FontSet, mut doc: Doc, o: Obj) -> u64 {
+    let key: Option<u64> = if o is .Ref { num, .. } { .Some(num) } else { .None }
+    if key is .Some(num) {
+        if set.by_ref.lookup(num) is .Some(i) { return i }
+    }
+    let dict = doc.resolve(o.clone()).to_dict()
+    let font = build_font(mut doc, dict, mut set.glyphs)
+    let i = set.fonts.len()
+    set.fonts.push(font)
+    if key is .Some(num) { set.by_ref.insert(num, i) }
+    i
+}
+
+/// Appends the text of `code`.
+pub fn Font.push_text(f: Font, code: u64, mut out: Vec<u8>) {
+    let m: u32 = if code < f.map.len() { f.map[code] } else { 0 }
+    if m == 0 {
+        // Say that something is there, rather than silently dropping it.
+        if f.wide { push_char(0xFFFD, mut out) }
+    } else if (m & MULTI) != 0 {
+        out.push_str(f.multi[(m & 0x7FFFFFFF).to_u64()])
+    } else {
+        push_char(m, mut out)
+    }
+}
+
+pub fn Font.width(f: Font, code: u64) -> f64 {
+    if code < f.widths.len() { f.widths[code] } else { f.default_width }
+}
+
+priv fn build_font(mut doc: Doc, dict: Dict, mut glyphs: Map<str, u32>) -> Font {
+    let name = match doc.get(dict, "BaseFont") {
+        .Name(n) => n.clone(),
+        _ => "",
+    }
+    let wide = dict.is_name("Subtype", "Type0")
+    let holder = dict.clone()
+    if wide {
+        if doc.get(dict, "DescendantFonts") is .Arr(items) {
+            if items.len() > 0 { holder = doc.resolve(items[0].clone()).to_dict() }
+        }
+    }
+    let desc = doc.get(holder, "FontDescriptor").to_dict()
+    let flags = doc.get(desc, "Flags").uint() ?? 0
+    let weight = doc.get(desc, "FontWeight").num() ?? 400.0
+    let lower = ascii_lower(name)
+    let font = Font {
+        wide,
+        map: [],
+        multi: [],
+        widths: [],
+        default_width: 1000.0,
+        bold: lower.contains("bold") || lower.contains("black") || lower.contains("heavy") || lower.contains("cmbx") || weight >= 600.0,
+        mono: (flags & 1) == 1 || lower.contains("courier") || lower.contains("mono") || lower.contains("cmtt") || lower.contains("menlo") || lower.contains("consol"),
+    }
+    if wide {
+        wide_widths(mut doc, holder, mut font)
+        wide_encoding(mut doc, dict, mut font)
+    } else {
+        simple_widths(mut doc, dict, desc, lower, mut font)
+        simple_encoding(mut doc, dict, desc, mut glyphs, mut font)
+    }
+    if doc.get(dict, "ToUnicode") is .Stream { dict: cmap, at } {
+        let data = doc.stream_data(cmap, at)
+        read_cmap(data, mut font)
+    }
+    font
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for c in b { out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn simple_widths(mut doc: Doc, dict: Dict, desc: Dict, lower: str, mut font: Font) {
+    // Type3 widths are in glyph space, which the font defines for itself.
+    let scale: f64 = 1.0
+    if dict.is_name("Subtype", "Type3") {
+        if doc.get(dict, "FontMatrix") is .Arr(m) {
+            if m.len() > 0 { scale = (m[0].num() ?? 0.001).abs() * 1000.0 }
+        }
+    }
+    if doc.get(dict, "Widths") is .Arr(items) {
+        let missing = doc.get(desc, "MissingWidth").num() ?? 0.0
+        let first = doc.get(dict, "FirstChar").uint() ?? 0
+        font.widths = Vec.filled(256, missing)
+        for i in 0..items.len() {
+            if first < 256 && first + i < 256 {
+                font.widths[first + i] = (doc.resolve(items[i].clone()).num() ?? missing) * scale
+            }
+        }
+        return
+    }
+    let times = lower.contains("times") || lower.contains("serif") && !lower.contains("sans")
+    let fixed = font.mono
+    font.widths = Vec.filled(256, if fixed { 600.0 } else if times { 500.0 } else { 556.0 })
+    if fixed { return }
+    for i in 0..95 {
+        let w: u16 = if times {
+            if font.bold { TIMES_BOLD[i] } else { TIMES[i] }
+        } else {
+            if font.bold { HELVETICA_BOLD[i] } else { HELVETICA[i] }
+        }
+        font.widths[i + 32] = w.to_f64()
+    }
+}
+
+priv fn simple_encoding(mut doc: Doc, dict: Dict, desc: Dict, mut glyphs: Map<str, u32>, mut font: Font) {
+    let base: Base = .Standard
+    if dict.is_name("Subtype", "TrueType") { base = .Win }
+    let enc = doc.get(dict, "Encoding")
+    let named = false
+    if enc is .Name(n) { named = pick_base(n, mut base) }
+    let parts = enc.to_dict()
+    if doc.get(parts, "BaseEncoding") is .Name(n) { named = pick_base(n, mut base) }
+    font.map = Vec.with_capacity(256)
+    for c in 0..256 { font.map.push(base_char(base, c.to_u8())) }
+    if !named {
+        if doc.get(desc, "FontFile") is .Stream { dict: file, at } {
+            if glyphs.is_empty() { glyphs = glyph_table() }
+            builtin_encoding(doc.stream_data(file, at), glyphs, mut font)
+        } else if doc.get(desc, "FontFile3") is .Stream { dict: file, at } {
+            if glyphs.is_empty() { glyphs = glyph_table() }
+            if file.is_name("Subtype", "Type1C") { cff_encoding(doc.stream_data(file, at), glyphs, mut font) }
+        }
+    }
+    if doc.get(parts, "Differences") is .Arr(items) {
+        if glyphs.is_empty() { glyphs = glyph_table() }
+        let code: u64 = 0
+        for it in items {
+            match doc.resolve(it.clone()) {
+                .Int(v) => { code = std.num.clamp(v, 0, 256).to_u64() }
+                .Name(n) => {
+                    if code < 256 {
+                        let cp = glyph_char(glyphs, n)
+                        // An unknown name such as "g32" usually still sits at its ASCII code.
+                        if cp != 0 { font.map[code] = cp }
+                    }
+                    code += 1
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn pick_base(name: str, mut base: Base) -> bool {
+    if name == "WinAnsiEncoding" {
+        base = .Win
+    } else if name == "MacRomanEncoding" {
+        base = .Mac
+    } else if name == "StandardEncoding" {
+        base = .Standard
+    } else {
+        return false
+    }
+    true
+}
+
+/// Reads `dup 65 /A put` lines from the clear-text part of an embedded Type 1 font.
+priv fn builtin_encoding(file: [u8], glyphs: Map<str, u32>, mut font: Font) {
+    let n = file.len()
+    let at = std.bytes.find(file, 0, n, "/Encoding")
+    let stop = std.bytes.find(file, at, n, "currentdict")
+    while at < stop {
+        at = std.bytes.find(file, at, stop, "dup ")
+        if at >= stop { return }
+        at += 4
+        let .Some(code) = read_uint(file, mut at) else { continue }
+        skip_ws(file, mut at)
+        if at >= stop || file[at] != '/' { continue }
+        at += 1
+        let cp = glyph_char(glyphs, read_name(file, mut at))
+        if code < 256 && cp != 0 { font.map[code] = cp }
+    }
+}
+
+priv fn wide_widths(mut doc: Doc, holder: Dict, mut font: Font) {
+    font.default_width = doc.get(holder, "DW").num() ?? 1000.0
+    let .Arr(items) = doc.get(holder, "W") else { return }
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let first = doc.resolve(items[i].clone()).uint() ?? 65536
+        match doc.resolve(items[i + 1].clone()) {
+            .Arr(list) => {
+                for k in 0..list.len() {
+                    if first < 65536 && first + k < 65536 {
+                        set_width(mut font, first + k, doc.resolve(list[k].clone()).num() ?? font.default_width)
+                    }
+                }
+                i += 2
+            }
+            o => {
+                let last = std.num.min(o.uint() ?? 0, 65535)
+                let w = if i + 2 < items.len() { doc.resolve(items[i + 2].clone()).num() ?? font.default_width } else { font.default_width }
+                let c = first
+                while c <= last {
+                    set_width(mut font, c, w)
+                    c += 1
+                }
+                i += 3
+            }
+        }
+    }
+}
+
+priv fn set_width(mut font: Font, code: u64, w: f64) {
+    while font.widths.len() <= code { font.widths.push(font.default_width) }
+    font.widths[code] = w
+}
+
+/// Without a ToUnicode map, only encodings that already are Unicode can be read.
+priv fn wide_encoding(mut doc: Doc, dict: Dict, mut font: Font) {
+    if doc.get(dict, "Encoding") is .Name(n) {
+        if n.contains("UCS2") || n.contains("UTF16") {
+            for c in 0..65536 { font.map.push(c.to_u32()) }
+        }
+    }
+}
+
+/// Applies the bfchar and bfrange sections of a ToUnicode CMap to `font`.
+pub fn read_cmap(d: [u8], mut font: Font) {
+    let n = d.len()
+    let at: u64 = 0
+    let budget: u64 = 1_000_000
+    while at < n {
+        skip_ws(d, mut at)
+        if at >= n { return }
+        if !is_letter(d[at]) {
+            // Operands outside the sections of interest.
+            if d[at] == '(' {
+                at += 1
+                let skip: Vec<u8> = []
+                read_literal(d, mut at, mut skip)
+            } else {
+                at += 1
+            }
+            continue
+        }
+        let start = at
+        while at < n && !is_ws(d[at]) && !is_delim(d[at]) { at += 1 }
+        let word = d[start..at]
+        if std.bytes.eq(word, "beginbfchar") {
+            while next_hex(d, mut at) is .Some(src) {
+                let .Some(dst) = next_hex(d, mut at) else { break }
+                set_text(mut font, code_of(src), dst)
+            }
+        } else if std.bytes.eq(word, "beginbfrange") {
+            while next_hex(d, mut at) is .Some(lo) {
+                let .Some(hi) = next_hex(d, mut at) else { break }
+                let first = code_of(lo)
+                let last = std.num.min(code_of(hi), 65535)
+                skip_ws(d, mut at)
+                if at < n && d[at] == '[' {
+                    at += 1
+                    let c = first
+                    while next_hex(d, mut at) is .Some(dst) {
+                        if c <= last { set_text(mut font, c, dst) }
+                        c += 1
+                    }
+                    skip_ws(d, mut at)
+                    if at < n && d[at] == ']' { at += 1 }
+                } else {
+                    let .Some(dst) = next_hex(d, mut at) else { break }
+                    let c = first
+                    while c <= last && budget > 0 {
+                        set_text(mut font, c, dst)
+                        bump(mut dst)
+                        c += 1
+                        budget -= 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn next_hex(d: [u8], mut at: u64) -> Option<Vec<u8>> {
+    skip_ws(d, mut at)
+    if at >= d.len() || d[at] != '<' { return .None }
+    at += 1
+    let out: Vec<u8> = []
+    read_hex(d, mut at, mut out)
+    .Some(move out)
+}
+
+priv fn code_of(b: Vec<u8>) -> u64 {
+    if b.len() > 4 { return 65536 }
+    let v: u64 = 0
+    for c in b { v = v * 256 + c.to_u64() }
+    v
+}
+
+/// Adds one to the last UTF-16 unit of a bfrange destination.
+priv fn bump(mut dst: Vec<u8>) {
+    let n = dst.len()
+    if n == 0 { return }
+    if dst[n - 1] < 255 {
+        dst[n - 1] = dst[n - 1] + 1
+        return
+    }
+    dst[n - 1] = 0
+    if n >= 2 { dst[n - 2] = dst[n - 2].wrapping_add(1) }
+}
+
+priv fn set_text(mut font: Font, code: u64, dst: Vec<u8>) {
+    if code > 65535 { return }
+    while font.map.len() <= code { font.map.push(0) }
+    if dst.len() == 1 {
+        font.map[code] = dst[0].to_u32()
+        return
+    }
+    if dst.len() == 2 {
+        let cp = dst[0].to_u32() * 256 + dst[1].to_u32()
+        // A map to NUL or U+FFFD says nothing, so a simple font keeps its own encoding.
+        if cp != 0 && cp != 0xFFFD { font.map[code] = cp }
+        return
+    }
+    let text: Vec<u8> = []
+    push_utf16(dst, true, mut text)
+    font.map[code] = MULTI | font.multi.len().to_u32()
+    font.multi.push(std.text.from_utf8_lossy(text))
+}

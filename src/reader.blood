@@ -1,0 +1,277 @@
+/// Whole-document operations: what every command and MCP tool is built on.
+namespace reader
+
+/// An inclusive list of 1-based page ranges; empty means every page.
+pub struct PageSet {
+    pub ranges: Vec<(u64, u64)>
+}
+
+pub struct BadPages {
+    pub spec: str
+}
+
+pub fn PageSet.all() -> PageSet { PageSet { ranges: [] } }
+
+/// Parses "3", "1-5", "2-", "-4" and comma-separated mixes of them.
+pub fn PageSet.parse(spec: str) -> PageSet fails { BadPages } {
+    let out = PageSet.all()
+    for part in spec.split(",") {
+        let p = part.trim()
+        let ends = p.split("-")
+        if p.is_empty() || p == "-" || ends.len() > 2 { fail BadPages { spec: spec.clone() } }
+        let first = if ends[0].trim().is_empty() { 1 } else { page_number(ends[0], spec)? }
+        let last = if ends.len() == 1 {
+            first
+        } else if ends[1].trim().is_empty() {
+            std.u64.MAX
+        } else {
+            page_number(ends[1], spec)?
+        }
+        if first == 0 || last < first { fail BadPages { spec: spec.clone() } }
+        out.ranges.push((first, last))
+    }
+    out
+}
+
+priv fn page_number(s: str, spec: str) -> u64 fails { BadPages } {
+    let t = s.trim()
+    // `parse_u64` may accept signs or separators; a page number is only digits.
+    let b: [u8] = t
+    for c in b {
+        if !pdf.is_digit(c) { fail BadPages { spec: spec.clone() } }
+    }
+    try { std.num.parse_u64(t)? } catch { _ => fail BadPages { spec: spec.clone() } }
+}
+
+pub fn PageSet.contains(s: PageSet, page: u64) -> bool {
+    if s.ranges.is_empty() { return true }
+    for r in s.ranges {
+        if page >= r.0 && page <= r.1 { return true }
+    }
+    false
+}
+
+/// The selected pages' lines, and which page each came from.
+pub struct Extract {
+    pub numbers: Vec<u64>
+    pub pages: Vec<Vec<pdf.Line>>
+}
+
+pub fn extract(mut doc: pdf.Doc, want: PageSet) -> Extract fails { pdf.Error } {
+    let out = Extract { numbers: [], pages: [] }
+    let fonts = pdf.FontSet.new()
+    let pages = doc.pages()?
+    for i in 0..pages.len() {
+        if !want.contains(i + 1) { continue }
+        let text = pdf.page_text(mut doc, mut fonts, pages[i])
+        out.numbers.push(i + 1)
+        out.pages.push(pdf.page_lines(text))
+    }
+    out
+}
+
+/// Markdown for the selected pages, separated by blank lines.
+pub fn markdown(mut doc: pdf.Doc, want: PageSet) -> str fails { pdf.Error } {
+    let ex = extract(mut doc, want)?
+    let style = pdf.Style.of(ex.pages)
+    let out: Vec<u8> = []
+    for lines in move ex.pages {
+        let md = pdf.to_markdown(pdf.drop_folios(move lines), style)
+        if md.is_empty() { continue }
+        if out.len() > 0 { out.push('\n') }
+        out.push_str(md)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Plain text for the selected pages, separated by form feeds as `pdftotext` does.
+pub fn plain(mut doc: pdf.Doc, want: PageSet) -> str fails { pdf.Error } {
+    let ex = extract(mut doc, want)?
+    let style = pdf.Style.of(ex.pages)
+    let out: Vec<u8> = []
+    for i in 0..ex.pages.len() {
+        if i > 0 { out.push(12) }
+        out.push_str(pdf.to_text(ex.pages[i], style))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Document metadata. An absent field is empty.
+pub struct Info {
+    pub title: str
+    pub author: str
+    pub subject: str
+    pub keywords: str
+    pub creator: str
+    pub producer: str
+    pub created: str
+    pub modified: str
+    pub version: str
+    pub pages: u64
+    pub bytes: u64
+}
+
+pub fn info(mut doc: pdf.Doc) -> Info fails { pdf.Error } {
+    let pages = doc.pages()?.len()
+    let d = doc.resolve(doc.trailer.at("Info")).to_dict()
+    let head = doc.data.view_of()[..std.num.min(doc.data.len(), 16)]
+    let end: u64 = 5
+    while end < head.len() && (pdf.is_digit(head[end]) || head[end] == '.') { end += 1 }
+    let version = std.text.from_utf8_lossy(head[5..end])
+    // Since PDF 1.4 an incremental update can raise the version in the catalog.
+    let root = doc.resolve(doc.trailer.at("Root")).to_dict()
+    if doc.get(root, "Version") is .Name(v) { version = v.clone() }
+    Info {
+        title: text_field(mut doc, d, "Title"),
+        author: text_field(mut doc, d, "Author"),
+        subject: text_field(mut doc, d, "Subject"),
+        keywords: text_field(mut doc, d, "Keywords"),
+        creator: text_field(mut doc, d, "Creator"),
+        producer: text_field(mut doc, d, "Producer"),
+        created: iso_date(text_field(mut doc, d, "CreationDate")),
+        modified: iso_date(text_field(mut doc, d, "ModDate")),
+        version,
+        pages,
+        bytes: doc.data.len(),
+    }
+}
+
+priv fn text_field(mut doc: pdf.Doc, d: pdf.Dict, key: str) -> str {
+    match doc.get(d, key) {
+        .Str(b) => pdf.text_string(b).trim(),
+        _ => "",
+    }
+}
+
+/// Turns "D:20240131120000+01'00'" into "2024-01-31T12:00:00+01:00". Anything else comes back unchanged.
+pub fn iso_date(s: str) -> str {
+    let b: [u8] = s
+    let at: u64 = if s.starts_with("D:") { 2 } else { 0 }
+    let k = at
+    while k < b.len() && pdf.is_digit(b[k]) { k += 1 }
+    let count = k - at
+    if count != 4 && count != 6 && count != 8 && count != 10 && count != 12 && count != 14 { return s.clone() }
+    let out: Vec<u8> = []
+    out.push_bytes(b[at..at + 4])
+    let i: u64 = 4
+    while i < count {
+        out.push(if i < 8 { '-' } else if i == 8 { 'T' } else { ':' })
+        out.push_bytes(b[at + i..at + i + 2])
+        i += 2
+    }
+    if count >= 10 {
+        // ISO 8601 wants minutes whenever it has hours.
+        if count == 10 { out.push_str(":00") }
+        if k < b.len() && b[k] == 'Z' {
+            out.push('Z')
+        } else if k + 2 < b.len() && (b[k] == '+' || b[k] == '-') && pdf.is_digit(b[k + 1]) && pdf.is_digit(b[k + 2]) {
+            out.push_bytes(b[k..k + 3])
+            out.push(':')
+            if k + 5 < b.len() && pdf.is_digit(b[k + 4]) && pdf.is_digit(b[k + 5]) {
+                out.push_bytes(b[k + 4..k + 6])
+            } else {
+                out.push_str("00")
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub struct Hit {
+    pub page: u64
+    pub snippet: str
+}
+
+pub struct Found {
+    /// Every match, including those past the limit.
+    pub total: u64
+    pub hits: Vec<Hit>
+}
+
+/// Case-insensitive search. Line breaks count as spaces, so phrases that wrap are still found.
+pub fn search(mut doc: pdf.Doc, query: str, limit: u64) -> Found fails { pdf.Error } {
+    let needle = fold(flatten(query))
+    let out = Found { total: 0, hits: [] }
+    let ex = extract(mut doc, PageSet.all())?
+    if needle.is_empty() { return out }
+    for i in 0..ex.pages.len() {
+        let text: Vec<u8> = []
+        for l in ex.pages[i] {
+            if text.len() > 0 { text.push(' ') }
+            text.push_str(l.text)
+        }
+        let flat = flatten(std.text.from_utf8_lossy(text))
+        let low = fold(flat)
+        let n = low.len()
+        let at: u64 = 0
+        while at < n {
+            let hit = std.bytes.find(low, at, n, needle)
+            if hit >= n { break }
+            out.total += 1
+            if out.hits.len() < limit { out.hits.push(Hit { page: ex.numbers[i], snippet: snippet(flat, hit, needle.len()) }) }
+            at = hit + needle.len()
+        }
+    }
+    out
+}
+
+/// Collapses all runs of whitespace to one space.
+priv fn flatten(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b {
+        if pdf.is_ws(c) {
+            if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+        } else {
+            out.push(c)
+        }
+    }
+    if out.len() > 0 && out[out.len() - 1] == ' ' { out.truncate(out.len() - 1) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Lowercases ASCII and Latin-1 letters. Lengths never change, so offsets still fit the original.
+priv fn fold(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let b: [u8] = s
+    let prev: u8 = 0
+    for c in b {
+        if c >= 'A' && c <= 'Z' {
+            out.push(c + 32)
+        } else if prev == 0xC3 && c >= 0x80 && c <= 0x9E && c != 0x97 {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        prev = c
+    }
+    out
+}
+
+const CONTEXT: u64 = 60
+
+/// The match with some context on each side, cut at spaces.
+priv fn snippet(s: str, at: u64, len: u64) -> str {
+    let b: [u8] = s
+    let from: u64 = 0
+    if at > CONTEXT {
+        from = at - CONTEXT
+        while from < at && b[from] != ' ' { from += 1 }
+        if from < at { from += 1 }
+    }
+    let end = at + len
+    let to = b.len()
+    if to - end > CONTEXT {
+        to = end + CONTEXT
+        while to > end && b[to] != ' ' { to -= 1 }
+    }
+    // With no space nearby the cut can land inside a character.
+    from = s.floor_char_boundary(from)
+    to = s.floor_char_boundary(to)
+    if to < end { to = end }
+    let out: Vec<u8> = []
+    if from > 0 { out.push_str("…") }
+    out.push_bytes(b[from..to])
+    if to < b.len() { out.push_str("…") }
+    std.text.from_utf8_lossy(out)
+}

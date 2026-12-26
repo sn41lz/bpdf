@@ -1,0 +1,392 @@
+/// The content-stream interpreter: runs text and matrix operators and records positioned text.
+namespace pdf
+
+/// `[a b 0; c d 0; e f 1]`, as PDF writes it.
+@derive(Copy)
+pub struct Mat {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+const IDENTITY: Mat = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+/// Applies `m`, then `n`.
+pub fn Mat.then(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.b * n.c,
+        b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c,
+        d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e,
+        f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+
+/// A run of text on one baseline. `u` runs along the text and `v` up from it, whatever the rotation.
+@derive(Copy)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+    pub u0: f64
+    pub u1: f64
+    pub v: f64
+    pub size: f64
+    /// Quarter turns the text direction makes from horizontal.
+    pub turn: u8
+    pub bold: bool
+    pub mono: bool
+}
+
+/// The text of one page, in the order the page draws it.
+pub struct PageText {
+    pub bytes: Vec<u8>
+    pub spans: Vec<Span>
+}
+
+@derive(Copy)
+struct State {
+    ctm: Mat
+    font: Option<u64>
+    size: f64
+    char_space: f64
+    word_space: f64
+    /// Horizontal scale, where 1 is normal.
+    stretch: f64
+    leading: f64
+    rise: f64
+}
+
+@derive(Copy)
+enum Item {
+    Num { value: f64 }
+    /// Bytes `from..to` of the string buffer.
+    Text { from: u64, to: u64 }
+    /// A name starting at this offset in the content.
+    Name { at: u64 }
+}
+
+const MAX_FORM_DEPTH: u64 = 12
+/// How many operators one page may run, forms included. Nested forms could otherwise multiply forever.
+const MAX_OPS: u64 = 50_000_000
+
+/// Runs a page's content and returns its text.
+pub fn page_text(mut doc: Doc, mut fonts: FontSet, page: Page) -> PageText {
+    let out = PageText { bytes: [], spans: [] }
+    let ctm = match page.rotate {
+        90 => Mat { a: 0.0, b: -1.0, c: 1.0, d: 0.0, e: 0.0, f: 0.0 },
+        180 => Mat { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0, f: 0.0 },
+        270 => Mat { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 0.0, f: 0.0 },
+        _ => IDENTITY,
+    }
+    let state = State {
+        ctm,
+        font: .None,
+        size: 0.0,
+        char_space: 0.0,
+        word_space: 0.0,
+        stretch: 1.0,
+        leading: 0.0,
+        rise: 0.0,
+    }
+    let data = doc.page_content(page)
+    let resources = doc.resolve(page.resources.clone()).to_dict()
+    let ops = MAX_OPS
+    run(mut doc, mut fonts, data, resources, state, 0, mut ops, mut out)
+    out
+}
+
+/// The operand `back` places from the end, as a number.
+priv fn num_at(items: Vec<Item>, back: u64) -> f64 {
+    if back > items.len() || back == 0 { return 0.0 }
+    match items[items.len() - back] {
+        .Num(v) => v,
+        _ => 0.0,
+    }
+}
+
+priv fn last_name(d: [u8], items: Vec<Item>) -> str {
+    for i in 0..items.len() {
+        if items[items.len() - 1 - i] is .Name(at) {
+            let p = at
+            return read_name(d, mut p)
+        }
+    }
+    ""
+}
+
+priv fn mat_from(items: Vec<Item>) -> Mat {
+    Mat {
+        a: num_at(items, 6),
+        b: num_at(items, 5),
+        c: num_at(items, 4),
+        d: num_at(items, 3),
+        e: num_at(items, 2),
+        f: num_at(items, 1),
+    }
+}
+
+priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, depth: u64, mut ops: u64, mut out: PageText) {
+    let font_dict = doc.get(res, "Font").to_dict()
+    let known: Map<str, u64> = Map.new()
+    let st = start
+    let stack: Vec<State> = []
+    let tm = IDENTITY
+    let line = IDENTITY
+    let items: Vec<Item> = []
+    let text: Vec<u8> = []
+    let n = d.len()
+    let at: u64 = 0
+    while at < n {
+        let c = d[at]
+        if is_ws(c) {
+            at += 1
+            continue
+        }
+        if is_digit(c) || c == '-' || c == '.' || c == '+' {
+            if read_number(d, mut at) is .Some(v) { items.push(.Num(v.value)) } else { at += 1 }
+            continue
+        }
+        if c == '(' || c == '<' && !(at + 1 < n && d[at + 1] == '<') {
+            at += 1
+            let from = text.len()
+            if c == '(' { read_literal(d, mut at, mut text) } else { read_hex(d, mut at, mut text) }
+            items.push(.Text { from, to: text.len() })
+            continue
+        }
+        if c == '/' {
+            at += 1
+            items.push(.Name(at))
+            while at < n && !is_ws(d[at]) && !is_delim(d[at]) { at += 1 }
+            continue
+        }
+        if c == '%' {
+            skip_ws(d, mut at)
+            continue
+        }
+        if is_delim(c) {
+            // Array and dictionary brackets: operands are kept flat, which is all the operators need.
+            at += 1
+            continue
+        }
+        let w = at
+        while at < n && !is_ws(d[at]) && !is_delim(d[at]) { at += 1 }
+        let len = at - w
+        if ops == 0 { return }
+        ops -= 1
+        let k = d[w]
+        if len == 1 {
+            if k == 'q' {
+                stack.push(st)
+            } else if k == 'Q' {
+                if (try stack.pop()).ok() is .Some(old) { st = old }
+            } else if k == '\'' {
+                line = Mat { e: 0.0, f: 0.0 - st.leading, ..IDENTITY }.then(line)
+                tm = line
+                show_items(fonts, items, text, st, mut tm, mut out)
+            } else if k == '"' {
+                if items.len() >= 3 {
+                    st.word_space = num_at(items, 3)
+                    st.char_space = num_at(items, 2)
+                }
+                line = Mat { e: 0.0, f: 0.0 - st.leading, ..IDENTITY }.then(line)
+                tm = line
+                // Only the string is shown; the two spacing numbers are not kerning.
+                let shown: Vec<Item> = []
+                if items.len() > 0 { shown.push(items[items.len() - 1]) }
+                show_items(fonts, shown, text, st, mut tm, mut out)
+            }
+        } else if len == 2 {
+            let k2 = d[w + 1]
+            if k == 'T' {
+                if k2 == 'j' || k2 == 'J' {
+                    show_items(fonts, items, text, st, mut tm, mut out)
+                } else if k2 == 'd' || k2 == 'D' {
+                    let ty = num_at(items, 1)
+                    if k2 == 'D' { st.leading = 0.0 - ty }
+                    line = Mat { e: num_at(items, 2), f: ty, ..IDENTITY }.then(line)
+                    tm = line
+                } else if k2 == 'm' {
+                    line = mat_from(items)
+                    tm = line
+                } else if k2 == '*' {
+                    line = Mat { e: 0.0, f: 0.0 - st.leading, ..IDENTITY }.then(line)
+                    tm = line
+                } else if k2 == 'f' {
+                    let name = last_name(d, items)
+                    st.size = num_at(items, 1)
+                    st.font = known.lookup(name)
+                    if st.font is .None && font_dict.has(name) {
+                        let i = fonts.load(mut doc, font_dict.at(name))
+                        known.insert(name, i)
+                        st.font = .Some(i)
+                    }
+                } else if k2 == 'c' {
+                    st.char_space = num_at(items, 1)
+                } else if k2 == 'w' {
+                    st.word_space = num_at(items, 1)
+                } else if k2 == 'z' {
+                    st.stretch = num_at(items, 1) / 100.0
+                } else if k2 == 'L' {
+                    st.leading = num_at(items, 1)
+                } else if k2 == 's' {
+                    st.rise = num_at(items, 1)
+                }
+            } else if k == 'B' && k2 == 'T' {
+                tm = IDENTITY
+                line = IDENTITY
+            } else if k == 'c' && k2 == 'm' {
+                st.ctm = mat_from(items).then(st.ctm)
+            } else if k == 'D' && k2 == 'o' {
+                if depth < MAX_FORM_DEPTH { run_form(mut doc, mut fonts, last_name(d, items), res, st, depth, mut ops, mut out) }
+            } else if k == 'g' && k2 == 's' {
+                let states = doc.get(res, "ExtGState").to_dict()
+                let gs = doc.get(states, last_name(d, items)).to_dict()
+                if doc.get(gs, "Font") is .Arr(pair) {
+                    if pair.len() == 2 {
+                        st.font = .Some(fonts.load(mut doc, pair[0]))
+                        st.size = pair[1].num() ?? st.size
+                    }
+                }
+            } else if k == 'B' && k2 == 'I' {
+                skip_inline_image(d, mut at)
+            }
+        }
+        items.clear()
+        text.clear()
+    }
+}
+
+/// Moves past an inline image's data to just after its `EI`.
+priv fn skip_inline_image(d: [u8], mut at: u64) {
+    let n = d.len()
+    at = std.bytes.find(d, at, n, "ID")
+    while at < n {
+        at = std.bytes.find(d, at, n, "EI")
+        if at >= n { return }
+        let p = at
+        at += 2
+        if !is_ws(d[p - 1]) || at < n && !is_ws(d[at]) { continue }
+        // Image bytes can spell "EI" too, but what follows the real one is readable.
+        let clean = true
+        for i in at..std.num.min(at + 12, n) {
+            if d[i] >= 127 || d[i] < 32 && !is_ws(d[i]) { clean = false }
+        }
+        if clean { return }
+    }
+}
+
+priv fn run_form(mut doc: Doc, mut fonts: FontSet, name: str, res: Dict, st: State, depth: u64, mut ops: u64, mut out: PageText) {
+    let objects = doc.get(res, "XObject").to_dict()
+    let .Stream { dict, at } = doc.get(objects, name) else { return }
+    if !dict.is_name("Subtype", "Form") { return }
+    let inner = st
+    if doc.get(dict, "Matrix") is .Arr(m) {
+        if m.len() == 6 {
+            let own = Mat {
+                a: m[0].num() ?? 1.0,
+                b: m[1].num() ?? 0.0,
+                c: m[2].num() ?? 0.0,
+                d: m[3].num() ?? 1.0,
+                e: m[4].num() ?? 0.0,
+                f: m[5].num() ?? 0.0,
+            }
+            inner.ctm = own.then(st.ctm)
+        }
+    }
+    let data = doc.stream_data(dict, at)
+    let own_res = if dict.has("Resources") { doc.get(dict, "Resources").to_dict() } else { res.clone() }
+    run(mut doc, mut fonts, data, own_res, inner, depth + 1, mut ops, mut out)
+}
+
+/// Shows strings and applies the kerning numbers between them, moving the text matrix along.
+priv fn show_items(fonts: FontSet, items: Vec<Item>, text: Vec<u8>, st: State, mut tm: Mat, mut out: PageText) {
+    let .Some(id) = st.font else { return }
+    for it in items {
+        match it {
+            .Num(v) => {
+                let tx = 0.0 - v / 1000.0 * st.size * st.stretch
+                tm = Mat { e: tx, ..IDENTITY }.then(tm)
+            }
+            .Text { from, to } => show(fonts.fonts[id], text.view_of()[from..to], st, mut tm, mut out),
+            .Name(_) => {}
+        }
+    }
+}
+
+priv fn hypot(x: f64, y: f64) -> f64 { (x * x + y * y).sqrt() }
+
+priv fn show(font: Font, s: [u8], st: State, mut tm: Mat, mut out: PageText) {
+    let from = out.bytes.len()
+    let advance: f64 = 0.0
+    if font.wide {
+        let i: u64 = 0
+        while i + 1 < s.len() {
+            let code = s[i].to_u64() * 256 + s[i + 1].to_u64()
+            i += 2
+            font.push_text(code, mut out.bytes)
+            advance += font.width(code) / 1000.0 * st.size + st.char_space
+        }
+    } else {
+        // groff sets a word space by spacing out just the letters around it: "s b", or "s a d" around a
+        // one-letter word. Longer strings with wide spacing are letterspaced words.
+        let split = s.len() <= 3 && st.char_space > st.size.abs() * 0.16
+        for i in 0..s.len() {
+            let c = s[i]
+            let code = c.to_u64()
+            if split && i > 0 { out.bytes.push(' ') }
+            font.push_text(code, mut out.bytes)
+            advance += font.width(code) / 1000.0 * st.size + st.char_space
+            if c == ' ' { advance += st.word_space }
+        }
+    }
+    advance = advance * st.stretch
+    // Spacing after the last glyph is part of the gap to the next one, not of the text.
+    let tail = if s.is_empty() { 0.0 } else { st.char_space * st.stretch }
+    let to = out.bytes.len()
+    let m = Mat { e: 0.0, f: st.rise, ..IDENTITY }.then(tm).then(st.ctm)
+    tm = Mat { e: advance, ..IDENTITY }.then(tm)
+    if to == from { return }
+    let end = Mat { e: 0.0 - tail, f: st.rise, ..IDENTITY }.then(tm).then(st.ctm)
+    let across = m.a.abs() >= m.b.abs()
+    let turn: u8 = if across { if m.a >= 0.0 { 0 } else { 2 } } else if m.b > 0.0 { 1 } else { 3 }
+    let (u0, v) = along(turn, m.e, m.f)
+    let (u1, _) = along(turn, end.e, end.f)
+    let size = hypot(m.c, m.d) * st.size.abs()
+    if !(size > 0.0) || !size.is_finite() || !u0.is_finite() || !u1.is_finite() || !v.is_finite() {
+        out.bytes.truncate(from)
+        return
+    }
+    let span = Span { from, to, u0, u1, v, size, turn, bold: font.bold, mono: font.mono }
+    let count = out.spans.len()
+    if count > 0 {
+        let last = out.spans[count - 1]
+        let same = last.turn == turn && (last.v - v).abs() < size * 0.02 && (last.size - size).abs() < size * 0.02
+        // Drawing the same text twice, a hair apart, is how some producers fake bold.
+        if same && (last.u0 - u0).abs() < size * 0.1 && last.to - last.from == to - from && to - from > 0 {
+            if std.bytes.eq(out.bytes.view_of()[last.from..last.to], out.bytes.view_of()[from..to]) {
+                out.bytes.truncate(from)
+                return
+            }
+        }
+        let gap = u0 - last.u1
+        if same && last.bold == font.bold && last.mono == font.mono && last.to == from && gap.abs() < size * 0.1 {
+            out.spans[count - 1] = Span { to, u1, ..last }
+            return
+        }
+    }
+    out.spans.push(span)
+}
+
+/// Turns a device point into coordinates along and above the text direction.
+priv fn along(turn: u8, x: f64, y: f64) -> (f64, f64) {
+    match turn {
+        0 => (x, y),
+        1 => (y, 0.0 - x),
+        2 => (0.0 - x, 0.0 - y),
+        _ => (0.0 - y, x),
+    }
+}

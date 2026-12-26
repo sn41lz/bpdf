@@ -1,0 +1,221 @@
+/// Stream filters: Flate, LZW, ASCIIHex, ASCII85, RunLength, and the PNG/TIFF predictors.
+namespace pdf
+
+/// The most one stream may expand to, so a small file cannot exhaust memory.
+const MAX_STREAM: u64 = 268_435_456
+
+/// Inflates zlib data. A damaged or truncated stream yields the bytes decoded before the fault.
+pub fn flate(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let opts = std.compress.deflate.Options { max_out: MAX_STREAM, size_hint: std.num.min(raw.len() * 4, MAX_STREAM) }
+    if (try std.compress.deflate.inflate_zlib_into(raw, opts, mut out)).is_ok() { return out }
+    // Past the header, a zlib stream is raw deflate. Some producers leave the header off.
+    if raw.len() > 2 && (raw[0] & 15) == 8 && (raw[0].to_u64() * 256 + raw[1].to_u64()) % 31 == 0 {
+        salvage(raw[2..], opts)
+    } else {
+        salvage(raw, opts)
+    }
+}
+
+/// What can be decoded of a raw deflate stream that is cut short or goes bad partway.
+priv fn salvage(raw: [u8], opts: std.compress.deflate.Options) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if inflate_part(raw, opts, mut out) { return out }
+    // A cut stream decodes up to the cut but a bad one fails whole, so find the longest good start.
+    let good: u64 = 0
+    let bad = raw.len()
+    while good + 1 < bad {
+        let mid = good + (bad - good) / 2
+        if inflate_part(raw[..mid], opts, mut out) { good = mid } else { bad = mid }
+    }
+    let _ = inflate_part(raw[..good], opts, mut out)
+    out
+}
+
+priv fn inflate_part(raw: [u8], opts: std.compress.deflate.Options, mut out: Vec<u8>) -> bool {
+    out.clear()
+    (try std.compress.deflate.inflate_prefix_into(raw, opts, std.compress.deflate.WINDOW, mut out)).is_ok()
+}
+
+pub fn ascii_hex(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    read_hex(raw, mut at, mut out)
+    out
+}
+
+pub fn ascii85(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u64 = 0
+    let k: u64 = 0
+    for c in raw {
+        if c == '~' { break }
+        if c == 'z' && k == 0 {
+            for _ in 0..4 { out.push(0) }
+            continue
+        }
+        if c < '!' || c > 'u' { continue }
+        acc = acc * 85 + (c - '!').to_u64()
+        k += 1
+        if k == 5 {
+            push_be(acc, 4, mut out)
+            acc = 0
+            k = 0
+        }
+    }
+    if k > 1 {
+        for _ in k..5 { acc = acc * 85 + 84 }
+        push_be(acc, k - 1, mut out)
+    }
+    out
+}
+
+/// The top `count` bytes of a 32-bit group.
+priv fn push_be(acc: u64, count: u64, mut out: Vec<u8>) {
+    let shift: u64 = 24
+    for i in 0..count {
+        out.push(((acc >> (shift - i * 8)) & 255).to_u8())
+    }
+}
+
+pub fn run_length(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n && out.len() < MAX_STREAM {
+        let c = raw[at].to_u64()
+        at += 1
+        if c == 128 { break }
+        if c < 128 {
+            let end = std.num.min(at + c + 1, n)
+            out.push_bytes(raw[at..end])
+            at = end
+        } else if at < n {
+            for _ in 0..(257 - c) { out.push(raw[at]) }
+            at += 1
+        }
+    }
+    out
+}
+
+/// LZW with 9 to 12 bit codes, most significant bit first. `early` is PDF's /EarlyChange.
+pub fn lzw(raw: [u8], early: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Entry `c` is the output bytes [starts[c], starts[c] + lens[c]).
+    let starts: Vec<u64> = Vec.filled(4097, 0)
+    let lens: Vec<u64> = Vec.filled(4097, 0)
+    let next: u64 = 258
+    let width: u64 = 9
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let has_prev = false
+    let prev_start: u64 = 0
+    let prev_len: u64 = 0
+    for b in raw {
+        acc = ((acc << 8) | b.to_u64()) & 0xFFFFFFFF
+        bits += 8
+        if bits < width { continue }
+        bits -= width
+        let code = (acc >> bits) & ((1u64 << width) - 1)
+        if code == 257 { break }
+        if code == 256 {
+            next = 258
+            width = 9
+            has_prev = false
+            continue
+        }
+        if out.len() > MAX_STREAM { break }
+        let start = out.len()
+        if code < 256 {
+            out.push(code.to_u8())
+        } else if code < next {
+            for i in 0..lens[code] {
+                let v = out[starts[code] + i]
+                out.push(v)
+            }
+        } else if code == next && has_prev {
+            for i in 0..prev_len {
+                let v = out[prev_start + i]
+                out.push(v)
+            }
+            let v = out[prev_start]
+            out.push(v)
+        } else {
+            break
+        }
+        if has_prev && next < 4096 {
+            // The new entry is the previous string plus the byte that followed it in the output.
+            starts[next] = prev_start
+            lens[next] = prev_len + 1
+            next += 1
+        }
+        has_prev = true
+        prev_start = start
+        prev_len = out.len() - start
+        let edge = next + early
+        width = if edge >= 2048 { 12 } else if edge >= 1024 { 11 } else if edge >= 512 { 10 } else { 9 }
+    }
+    out
+}
+
+/// Undoes a PNG (10 and up) or TIFF (2) predictor.
+pub fn unpredict(move data: Vec<u8>, parms: Dict) -> Vec<u8> {
+    let predictor = parms.at("Predictor").uint() ?? 1
+    if predictor < 2 { return data }
+    let colors = std.num.clamp(parms.at("Colors").uint() ?? 1, 1, 32)
+    let bpc = std.num.clamp(parms.at("BitsPerComponent").uint() ?? 8, 1, 16)
+    let columns = std.num.clamp(parms.at("Columns").uint() ?? 1, 1, 1_000_000)
+    let bpp = std.num.max((colors * bpc + 7) / 8, 1)
+    let row = (colors * bpc * columns + 7) / 8
+    if predictor == 2 {
+        if bpc != 8 { return data }
+        let i: u64 = 0
+        while i < data.len() {
+            if i % row >= bpp {
+                let left = data[i - bpp]
+                data[i] = data[i].wrapping_add(left)
+            }
+            i += 1
+        }
+        return data
+    }
+    let n = data.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let at: u64 = 0
+    while at < n {
+        let kind = data[at]
+        at += 1
+        let len = std.num.min(row, n - at)
+        let base = out.len()
+        for i in 0..len {
+            let x = data[at + i]
+            let left: u8 = if i >= bpp { out[base + i - bpp] } else { 0 }
+            let up: u8 = if base >= row { out[base + i - row] } else { 0 }
+            let v = if kind == 0 {
+                x
+            } else if kind == 1 {
+                x.wrapping_add(left)
+            } else if kind == 2 {
+                x.wrapping_add(up)
+            } else if kind == 3 {
+                x.wrapping_add(((left.to_u64() + up.to_u64()) / 2).to_u8())
+            } else if kind == 4 {
+                let diag: u8 = if i >= bpp && base >= row { out[base + i - row - bpp] } else { 0 }
+                x.wrapping_add(paeth(left, up, diag))
+            } else {
+                x
+            }
+            out.push(v)
+        }
+        at += len
+    }
+    out
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = (p - a.to_i64()).abs()
+    let pb = (p - b.to_i64()).abs()
+    let pc = (p - c.to_i64()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}

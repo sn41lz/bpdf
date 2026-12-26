@@ -1,0 +1,453 @@
+/// PDF object syntax: a tolerant lexer and parser over raw bytes. Nothing here traps on hostile input.
+namespace pdf
+
+/// Everything that can go wrong while reading a document.
+@derive(Eq)
+pub enum Error {
+    NotPdf
+    Encrypted
+    NoPages
+    Malformed { what: str, at: u64 }
+}
+
+/// A message fit for a terminal or a tool result.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotPdf => "not a PDF file (no %PDF- header)",
+        .Encrypted => "the PDF is encrypted; bpdf does not support encrypted files",
+        .NoPages => "the PDF has no readable page tree",
+        .Malformed { what, at } => "malformed PDF: $what (at byte $at)",
+    }
+}
+
+/// Any PDF object. `Stream` remembers where its raw bytes start in the file.
+pub enum Obj {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Real { value: f64 }
+    Str { bytes: Vec<u8> }
+    Name { name: str }
+    Arr { items: Vec<Obj> }
+    Dict { dict: Dict }
+    Ref { num: u64, gen: u64 }
+    Stream { dict: Dict, at: u64 }
+}
+
+/// Dictionary entries in file order. They are small, so a linear scan beats hashing.
+pub struct Dict {
+    pub keys: Vec<str>
+    pub vals: Vec<Obj>
+}
+
+const MAX_DEPTH: u64 = 64
+
+pub fn Dict.new() -> Dict { Dict { keys: [], vals: [] } }
+
+/// The raw value of `key`, or null. References are not followed.
+pub fn Dict.at(d: Dict, key: str) -> Obj {
+    for i in 0..d.keys.len() {
+        if d.keys[i] == key { return d.vals[i].clone() }
+    }
+    .Null
+}
+
+pub fn Dict.has(d: Dict, key: str) -> bool {
+    for k in d.keys {
+        if k == key { return true }
+    }
+    false
+}
+
+/// Whether `key` holds exactly the name `want`.
+pub fn Dict.is_name(d: Dict, key: str, want: str) -> bool {
+    match d.at(key) {
+        .Name(n) => n == want,
+        _ => false,
+    }
+}
+
+pub fn Obj.num(o: Obj) -> Option<f64> {
+    match o {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// A non-negative integer; everything else is `None`.
+pub fn Obj.uint(o: Obj) -> Option<u64> {
+    match o {
+        .Int(v) => if v >= 0 { .Some(v.to_u64()) } else { .None },
+        .Real(v) => if v >= 0.0 { .Some(v.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The dictionary of a dictionary or stream; empty for anything else.
+pub fn Obj.to_dict(o: Obj) -> Dict {
+    match o {
+        .Dict(d) => d.clone(),
+        .Stream { dict, .. } => dict.clone(),
+        _ => Dict.new(),
+    }
+}
+
+pub fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 || c == 12
+}
+
+pub fn is_delim(c: u8) -> bool {
+    c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%'
+}
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Moves past whitespace and `%` comments.
+pub fn skip_ws(d: [u8], mut at: u64) {
+    let n = d.len()
+    while at < n {
+        let c = d[at]
+        if is_ws(c) {
+            at += 1
+        } else if c == '%' {
+            while at < n && d[at] != '\n' && d[at] != '\r' { at += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+/// Consumes `word` if it is next.
+pub fn eat(d: [u8], mut at: u64, word: str) -> bool {
+    let w: [u8] = word
+    if at > d.len() || d.len() - at < w.len() { return false }
+    for i in 0..w.len() {
+        if d[at + i] != w[i] { return false }
+    }
+    at += w.len()
+    true
+}
+
+@derive(Copy)
+pub struct Number {
+    pub value: f64
+    pub int: i64
+    pub is_int: bool
+}
+
+/// Reads a number. Digits past what an `i64` holds only move the float, so nothing overflows.
+pub fn read_number(d: [u8], mut at: u64) -> Option<Number> {
+    let n = d.len()
+    let start = at
+    let neg = false
+    while at < n && (d[at] == '+' || d[at] == '-') {
+        if d[at] == '-' { neg = true }
+        at += 1
+    }
+    let int: i64 = 0
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    while at < n && is_digit(d[at]) {
+        let v = (d[at] - '0').to_i64()
+        if digits < 18 { int = int * 10 + v }
+        value = value * 10.0 + v.to_f64()
+        digits += 1
+        at += 1
+    }
+    let is_int = true
+    if at < n && d[at] == '.' {
+        is_int = false
+        at += 1
+        let scale: f64 = 1.0
+        while at < n && (is_digit(d[at]) || d[at] == '-') {
+            // "12.-34" is a known producer bug; the digits after the stray sign are dropped.
+            if d[at] == '-' {
+                while at < n && (is_digit(d[at]) || d[at] == '-') { at += 1 }
+                break
+            }
+            scale = scale * 0.1
+            value = value + (d[at] - '0').to_f64() * scale
+            digits += 1
+            at += 1
+        }
+    }
+    if digits == 0 && is_int {
+        at = start
+        return .None
+    }
+    // Too long for `int`: only the float is right.
+    if digits > 18 { is_int = false }
+    if neg {
+        int = 0 - int
+        value = 0.0 - value
+    }
+    .Some(Number { value, int, is_int })
+}
+
+/// Reads an unsigned integer after optional whitespace.
+pub fn read_uint(d: [u8], mut at: u64) -> Option<u64> {
+    let p = at
+    skip_ws(d, mut p)
+    if p >= d.len() || !is_digit(d[p]) { return .None }
+    let v: u64 = 0
+    while p < d.len() && is_digit(d[p]) {
+        if v > 100_000_000_000_000_000 { return .None }
+        v = v * 10 + (d[p] - '0').to_u64()
+        p += 1
+    }
+    at = p
+    .Some(v)
+}
+
+/// Appends the bytes of a literal string; `at` is just past the opening parenthesis.
+pub fn read_literal(d: [u8], mut at: u64, mut out: Vec<u8>) {
+    let n = d.len()
+    let depth: u64 = 1
+    while at < n {
+        let c = d[at]
+        at += 1
+        if c == '(' {
+            depth += 1
+            out.push(c)
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 { return }
+            out.push(c)
+        } else if c == '\r' {
+            // Any end-of-line marker in a string reads as one line feed.
+            if at < n && d[at] == '\n' { at += 1 }
+            out.push('\n')
+        } else if c == '\\' {
+            if at >= n { return }
+            let e = d[at]
+            at += 1
+            if e == 'n' {
+                out.push('\n')
+            } else if e == 'r' {
+                out.push('\r')
+            } else if e == 't' {
+                out.push('\t')
+            } else if e == 'b' {
+                out.push(8)
+            } else if e == 'f' {
+                out.push(12)
+            } else if e == '\r' {
+                if at < n && d[at] == '\n' { at += 1 }
+            } else if e == '\n' {
+                // A backslash at the end of a line joins it to the next.
+            } else if e >= '0' && e <= '7' {
+                let v: u64 = (e - '0').to_u64()
+                let k: u64 = 1
+                while k < 3 && at < n && d[at] >= '0' && d[at] <= '7' {
+                    v = v * 8 + (d[at] - '0').to_u64()
+                    at += 1
+                    k += 1
+                }
+                out.push((v & 255).to_u8())
+            } else {
+                out.push(e)
+            }
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+/// Appends the bytes of a hex string; `at` is just past the opening `<`.
+pub fn read_hex(d: [u8], mut at: u64, mut out: Vec<u8>) {
+    let n = d.len()
+    let high: Option<u8> = .None
+    while at < n {
+        let c = d[at]
+        at += 1
+        if c == '>' { break }
+        if hex_val(c) is .Some(v) {
+            if high is .Some(h) {
+                out.push(h * 16 + v)
+                high = .None
+            } else {
+                high = .Some(v)
+            }
+        }
+    }
+    // An odd final digit is followed by an implied zero.
+    if high is .Some(h) { out.push(h * 16) }
+}
+
+/// Reads a name; `at` is just past the slash.
+pub fn read_name(d: [u8], mut at: u64) -> str {
+    let n = d.len()
+    let start = at
+    let escaped = false
+    while at < n && !is_ws(d[at]) && !is_delim(d[at]) {
+        if d[at] == '#' { escaped = true }
+        at += 1
+    }
+    if !escaped { return std.text.from_utf8_lossy(d[start..at]) }
+    let out: Vec<u8> = []
+    let i = start
+    while i < at {
+        if d[i] == '#' && i + 2 < at {
+            let hi = hex_val(d[i + 1])
+            let lo = hex_val(d[i + 2])
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push(h * 16 + l)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(d[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Parses one object, resolving `n g R` into a reference. Streams need `read_indirect`.
+pub fn parse_obj(d: [u8], mut at: u64, depth: u64) -> Obj fails { Error } {
+    skip_ws(d, mut at)
+    let n = d.len()
+    if at >= n { fail Error.Malformed { what: "unexpected end of data", at } }
+    if depth > MAX_DEPTH { fail Error.Malformed { what: "objects nested too deeply", at } }
+    let c = d[at]
+    if c == '/' {
+        at += 1
+        return .Name(read_name(d, mut at))
+    }
+    if c == '(' {
+        at += 1
+        let out: Vec<u8> = []
+        read_literal(d, mut at, mut out)
+        return .Str(move out)
+    }
+    if c == '<' {
+        if at + 1 < n && d[at + 1] == '<' {
+            at += 2
+            return .Dict(parse_dict_body(d, mut at, depth)?)
+        }
+        at += 1
+        let out: Vec<u8> = []
+        read_hex(d, mut at, mut out)
+        return .Str(move out)
+    }
+    if c == '[' {
+        at += 1
+        let items: Vec<Obj> = []
+        while true {
+            skip_ws(d, mut at)
+            if at >= n { break }
+            if d[at] == ']' {
+                at += 1
+                break
+            }
+            // A stray closer means the bracket was never closed; keep what was read.
+            if d[at] == '>' || d[at] == ')' || d[at] == '}' { break }
+            items.push(parse_obj(d, mut at, depth + 1)?)
+        }
+        return .Arr(move items)
+    }
+    if is_digit(c) || c == '+' || c == '-' || c == '.' {
+        let num = read_number(d, mut at)
+        if num is .Some(v) {
+            if !v.is_int { return .Real(v.value) }
+            if v.int >= 0 {
+                let p = at
+                if read_uint(d, mut p) is .Some(gen) {
+                    skip_ws(d, mut p)
+                    if p < n && d[p] == 'R' && (p + 1 >= n || is_ws(d[p + 1]) || is_delim(d[p + 1])) {
+                        at = p + 1
+                        return .Ref { num: v.int.to_u64(), gen }
+                    }
+                }
+            }
+            return .Int(v.int)
+        }
+        at += 1
+        return .Null
+    }
+    let start = at
+    while at < n && !is_ws(d[at]) && !is_delim(d[at]) { at += 1 }
+    if at == start {
+        fail Error.Malformed { what: "unexpected delimiter", at }
+    }
+    let w = d[start..at]
+    if std.bytes.eq(w, "true") { return .Bool(true) }
+    if std.bytes.eq(w, "false") { return .Bool(false) }
+    if std.bytes.eq(w, "endobj") || std.bytes.eq(w, "endstream") {
+        at = start
+        fail Error.Malformed { what: "object ends early", at: start }
+    }
+    .Null
+}
+
+/// Reads entries up to `>>`; `at` is just past `<<`.
+pub fn parse_dict_body(d: [u8], mut at: u64, depth: u64) -> Dict fails { Error } {
+    let out = Dict.new()
+    let n = d.len()
+    while true {
+        skip_ws(d, mut at)
+        if at >= n { break }
+        if d[at] == '>' {
+            at += 1
+            if at < n && d[at] == '>' { at += 1 }
+            break
+        }
+        if d[at] != '/' {
+            // Tolerate junk between entries, but never run past the object.
+            if d[at] == 'e' && at + 3 <= n && std.bytes.eq(d[at..at + 3], "end") { break }
+            at += 1
+            continue
+        }
+        at += 1
+        let key = read_name(d, mut at)
+        skip_ws(d, mut at)
+        if at < n && d[at] == '>' {
+            out.keys.push(key)
+            out.vals.push(.Null)
+            continue
+        }
+        let val = parse_obj(d, mut at, depth + 1)?
+        out.keys.push(key)
+        out.vals.push(val)
+    }
+    out
+}
+
+/// An `n g obj` definition.
+pub struct Indirect {
+    pub num: u64
+    pub obj: Obj
+}
+
+/// Parses the indirect object at `from`, including where its stream data begins.
+pub fn read_indirect(d: [u8], from: u64) -> Indirect fails { Error } {
+    let at = from
+    let .Some(num) = read_uint(d, mut at) else { fail Error.Malformed { what: "expected an object number", at: from } }
+    let .Some(_) = read_uint(d, mut at) else { fail Error.Malformed { what: "expected a generation number", at: from } }
+    skip_ws(d, mut at)
+    if !eat(d, mut at, "obj") { fail Error.Malformed { what: "expected 'obj'", at: from } }
+    let obj = parse_obj(d, mut at, 0)?
+    if obj is .Dict(_) {
+        skip_ws(d, mut at)
+        if eat(d, mut at, "stream") {
+            if at < d.len() && d[at] == '\r' { at += 1 }
+            if at < d.len() && d[at] == '\n' { at += 1 }
+            return Indirect { num, obj: .Stream { dict: obj.to_dict(), at } }
+        }
+    }
+    Indirect { num, obj }
+}

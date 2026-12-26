@@ -1,0 +1,79 @@
+namespace pdf
+
+priv fn as_text(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn sample() -> str {
+    let s = ""
+    for i in 0..400 { s.push("line $i of a compressible sample\n") }
+    s
+}
+
+test "flate round-trips" {
+    let z = std.compress.deflate.deflate_zlib(sample())
+    assert z.len() < sample().len() / 4
+    assert as_text(flate(z)) == sample()
+}
+
+test "flate reads a fixed zlib stream made by another implementation" {
+    // Python: zlib.compress(b"hello hello hello hello")
+    let z: Vec<u8> = [0x78, 0x9C, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0xC8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08, 0xB1]
+    assert as_text(flate(z)) == "hello hello hello hello"
+}
+
+test "damaged flate keeps what came before the damage" {
+    let z = std.compress.deflate.deflate_zlib(sample())
+    let cut = flate(z.view_of()[..z.len() / 2])
+    assert cut.len() > 0
+    assert sample().starts_with(as_text(cut))
+    // Garbage in the middle: everything ahead of it survives.
+    let bent = z.clone()
+    for i in z.len() / 2..z.len() { bent[i] = 0xFF }
+    let part = flate(bent)
+    assert part.len() > 1000 && part.len() < sample().len() * 3
+    assert as_text(part).starts_with("line 0 of a compressible sample\nline 1 ")
+    // A wrong checksum loses nothing.
+    let last = z.len() - 1
+    z[last] = z[last].wrapping_add(1)
+    assert as_text(flate(z)) == sample()
+    // Raw deflate with no zlib wrapper.
+    assert as_text(flate(std.compress.deflate.deflate(sample()))) == sample()
+    assert flate("").is_empty()
+}
+
+test "ascii filters" {
+    assert as_text(ascii_hex("48 65 6c 6C 6f>junk")) == "Hello"
+    assert as_text(ascii85("87cURD]i,\"Ebo80~>")) == "Hello World!"
+    assert as_text(ascii85("87cUR\nDZ~>")) == "Hello"
+    assert ascii85("z~>").len() == 4
+}
+
+test "run length" {
+    let raw: Vec<u8> = [2, 'a', 'b', 'c', 254, 'x', 128, 'z']
+    assert as_text(run_length(raw)) == "abcxxx"
+}
+
+test "lzw decodes the example from ISO 32000" {
+    let raw: Vec<u8> = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01]
+    assert as_text(lzw(raw, 1)) == "-----A---B"
+}
+
+priv fn parms(s: str) -> Dict fails { Error } {
+    let at: u64 = 0
+    parse_obj(s, mut at, 0)?.to_dict()
+}
+
+test "png predictors undo each row filter" {
+    let p = parms("<< /Predictor 15 /Columns 3 >>")?
+    let raw: Vec<u8> = [0, 1, 2, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 4, 1, 1, 1]
+    let want: Vec<u8> = [1, 2, 3, 1, 2, 3, 2, 3, 4, 2, 3, 4, 3, 4, 5]
+    let got = unpredict(move raw, p)
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "tiff predictor adds the pixel to the left" {
+    let p = parms("<< /Predictor 2 /Columns 3 >>")?
+    let raw: Vec<u8> = [1, 1, 1, 5, 1, 1]
+    let got = unpredict(move raw, p)
+    assert got[2] == 3 && got[3] == 5 && got[5] == 7
+}

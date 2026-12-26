@@ -1,0 +1,159 @@
+/// Builds small, valid PDFs for the other tests.
+namespace fixture
+
+/// A PDF under construction. Object numbers start at 1.
+struct Builder {
+    out: Vec<u8>
+    offsets: Vec<u64>
+    compress: bool
+}
+
+fn Builder.new(compress: bool) -> Builder {
+    let out: Vec<u8> = []
+    out.push_str("%PDF-1.7\n")
+    Builder { out, offsets: [], compress }
+}
+
+/// Adds object `body` and returns its number.
+fn Builder.add(mut b: Builder, body: str) -> u64 {
+    b.offsets.push(b.out.len())
+    let num = b.offsets.len()
+    b.out.push_str("$num 0 obj\n$body\nendobj\n")
+    num
+}
+
+/// Adds a stream, deflated if the builder compresses. `extra` holds more dictionary entries.
+fn Builder.stream(mut b: Builder, extra: str, data: [u8]) -> u64 {
+    let body: Vec<u8> = []
+    let filter = ""
+    if b.compress {
+        body = std.compress.deflate.deflate_zlib(data)
+        filter = "/Filter /FlateDecode "
+    } else {
+        body.push_bytes(data)
+    }
+    b.offsets.push(b.out.len())
+    let num = b.offsets.len()
+    b.out.push_str("$num 0 obj\n<< $extra $filter/Length ${body.len()} >>\nstream\n")
+    b.out.push_bytes(body)
+    b.out.push_str("\nendstream\nendobj\n")
+    num
+}
+
+/// Ends the file with a classic cross-reference table.
+fn Builder.finish(move b: Builder, trailer: str) -> Vec<u8> {
+    let start = b.out.len()
+    b.out.push_str("xref\n0 ${b.offsets.len() + 1}\n0000000000 65535 f \n")
+    for off in b.offsets {
+        let digits = "$off"
+        for _ in digits.len()..10 { b.out.push('0') }
+        b.out.push_str("$digits 00000 n \n")
+    }
+    b.out.push_str("trailer\n<< /Size ${b.offsets.len() + 1} $trailer >>\nstartxref\n$start\n%%EOF\n")
+    b.out.clone()
+}
+
+const FONTS: str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >> /F3 << /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >> >>"
+
+/// A document with one page per content stream, the standard fonts F1 to F3, and `info` as /Info.
+fn document(contents: Vec<str>, info: str, compress: bool) -> Vec<u8> {
+    let b = Builder.new(compress)
+    // Objects 1 to 3 are the catalog, the page tree and the metadata; pages follow in pairs.
+    let _ = b.add("<< /Type /Catalog /Pages 2 0 R >>")
+    let kids = ""
+    for i in 0..contents.len() { kids.push("${4 + i * 2} 0 R ") }
+    let _ = b.add("<< /Type /Pages /Kids [ $kids] /Count ${contents.len()} /MediaBox [0 0 612 792] /Resources << $FONTS >> >>")
+    let _ = b.add("<< $info >>")
+    for i in 0..contents.len() {
+        let _ = b.add("<< /Type /Page /Parent 2 0 R /Contents ${5 + i * 2} 0 R >>")
+        let _ = b.stream("", contents[i])
+    }
+    Builder.finish(move b, "/Root 1 0 R /Info 3 0 R")
+}
+
+/// One page with content `c`.
+fn page(c: str) -> Vec<u8> { document([c.clone()], "", false) }
+
+/// Two pages with a title, headings, wrapped paragraphs, a list and a listing.
+fn report(compress: bool) -> Vec<u8> {
+    let one = """
+        BT /F2 24 Tf 72 720 Td (Annual Report) Tj ET
+        BT /F1 12 Tf 14 TL 72 680 Td (The first paragraph is long enough to wrap onto a second) Tj T*
+        (line, and it ends with a hyphen-) Tj T* (ated word.) Tj ET
+        BT /F2 16 Tf 72 610 Td (Results) Tj ET
+        BT /F1 12 Tf 14 TL 72 585 Td (\\225 Revenue rose) Tj T* (\\225 Costs fell) Tj ET
+        """
+    let two = """
+        BT /F2 16 Tf 72 720 Td (Method) Tj ET
+        BT /F1 12 Tf 72 690 Td (Run the following command to rebuild every figure:) Tj ET
+        BT /F3 10 Tf 12 TL 72 660 Td (make clean) Tj T* (  make all) Tj ET
+        BT /F1 12 Tf 72 620 Td (Caf\\351 Zanzibar closes the report.) Tj ET
+        """
+    document([one, two], "/Title (Annual Report) /Author (Ada Lovelace) /Subject (Testing) /Creator (fixture) /Producer (bpdf tests) /CreationDate (D:20240131120000+01'00')", compress)
+}
+
+/// `report`-like text stored the PDF 1.5 way: objects in an object stream, found by a cross-reference stream.
+fn modern() -> Vec<u8> {
+    let b = Builder.new(true)
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << $FONTS >> >>",
+        "<< /Title (Packed) >>",
+    ]
+    let head = ""
+    let body = ""
+    for i in 0..objects.len() {
+        head.push("${i + 1} ${body.len()} ")
+        body.push(objects[i])
+        body.push(" ")
+    }
+    let at5 = b.out.len()
+    b.offsets = [0, 0, 0, 0]
+    let _ = b.stream("", "BT /F1 12 Tf 72 700 Td (Hello from an object stream) Tj ET")
+    let at6 = b.out.len()
+    let _ = b.stream("/Type /ObjStm /N 4 /First ${head.len()}", "$head$body")
+    let at7 = b.out.len()
+    // Rows are type, offset or stream number, and index, with PNG "up" prediction as real writers use.
+    let rows: Vec<Vec<u8>> = [xref_row(0, 0, 0)]
+    for i in 0..4 { rows.push(xref_row(2, 6, i)) }
+    rows.push(xref_row(1, at5, 0))
+    rows.push(xref_row(1, at6, 0))
+    rows.push(xref_row(1, at7, 0))
+    let table: Vec<u8> = []
+    for r in 0..rows.len() {
+        table.push(2)
+        for c in 0..4 {
+            let up: u8 = if r > 0 { rows[r - 1][c] } else { 0 }
+            table.push(rows[r][c].wrapping_sub(up))
+        }
+    }
+    let _ = b.stream("/Type /XRef /Size 8 /W [1 2 1] /Root 1 0 R /Info 4 0 R /DecodeParms << /Predictor 12 /Columns 4 >>", table)
+    b.out.push_str("startxref\n$at7\n%%EOF\n")
+    b.out.clone()
+}
+
+fn xref_row(kind: u8, a: u64, b: u64) -> Vec<u8> { [kind, (a >> 8).to_u8(), (a & 255).to_u8(), b.to_u8()] }
+
+/// Replaces every `from` with `to`.
+fn patch(data: [u8], from: str, to: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let hit = std.bytes.find(data, at, data.len(), from)
+        out.push_bytes(data[at..hit])
+        if hit < data.len() { out.push_str(to) }
+        at = hit + from.len()
+    }
+    out
+}
+
+fn markdown_of(move data: Vec<u8>) -> str fails { pdf.Error } {
+    let doc = pdf.Doc.open(move data)?
+    reader.markdown(mut doc, reader.PageSet.all())?
+}
+
+fn text_of(move data: Vec<u8>) -> str fails { pdf.Error } {
+    let doc = pdf.Doc.open(move data)?
+    reader.plain(mut doc, reader.PageSet.all())?
+}

@@ -1,0 +1,77 @@
+namespace pdf
+
+priv fn parsed(s: str) -> Obj fails { Error } {
+    let at: u64 = 0
+    parse_obj(s, mut at, 0)?
+}
+
+priv fn string_of(s: str) -> str fails { Error } {
+    match parsed(s)? {
+        .Str(b) => std.text.from_utf8_lossy(b),
+        _ => "not a string",
+    }
+}
+
+test "numbers parse, however oddly they are written" {
+    assert parsed("42")?.uint() == .Some(42)
+    assert parsed("-17")?.num() == .Some(-17.0)
+    assert parsed("+3.5")?.num() == .Some(3.5)
+    assert parsed(".25")?.num() == .Some(0.25)
+    assert parsed("4.")?.num() == .Some(4.0)
+    assert parsed("--5")?.num() == .Some(-5.0)
+    // Far past 64 bits: no trap, and still a large number.
+    assert (parsed("99999999999999999999999")?.num() ?? 0.0) > 1.0e22
+}
+
+test "literal strings handle escapes, octal, nesting and line ends" {
+    assert string_of("(a(b)c)")? == "a(b)c"
+    assert string_of(r"(\(\)\\)")? == r"()\"
+    assert string_of(r"(\101\1023\7)")? == "AB3\u{7}"
+    assert string_of(r"(tab\tnl\n)")? == "tab\tnl\n"
+    assert string_of("(one\\\ntwo)")? == "onetwo"
+    assert string_of("(one\r\ntwo)")? == "one\ntwo"
+}
+
+test "hex strings skip whitespace and pad an odd digit" {
+    assert string_of("<48 65\n6C6c6F>")? == "Hello"
+    assert string_of("<414>")? == "A@"
+}
+
+test "names decode #xx" {
+    let n = match parsed("/A#20B#2FC")? {
+        .Name(n) => n.clone(),
+        _ => "",
+    }
+    assert n == "A B/C"
+}
+
+test "dictionaries, arrays and references nest" {
+    let d = parsed("<< /Kids [3 0 R 4 0 R 7 8] /Sub << /X true /Y null >> % note\n /N -1 >>")?.to_dict()
+    let count: u64 = 0
+    if d.at("Kids") is .Arr(items) {
+        count = items.len()
+        assert items[1] is .Ref { num: 4, .. }
+        assert items[3].uint() == .Some(8)
+    }
+    assert count == 4
+    assert d.at("Sub").to_dict().at("X") is .Bool(true)
+    assert d.at("N").uint() == .None
+    assert d.at("Missing") is .Null
+}
+
+test "broken objects fail or recover, and never trap" {
+    for s in ["", "<<", "[", "(", "<", ">>", ")", "<< /A", "<< /A [1 2", "[1 2 >>", "/", "<< /A 1 endobj"] {
+        let at: u64 = 0
+        let _ = (try parse_obj(s, mut at, 0)).is_ok()
+        assert at <= s.len()
+    }
+    let deep = ""
+    for _ in 0..5000 { deep.push("[") }
+    assert (try parsed(deep)).is_err()
+}
+
+test "an indirect stream knows where its data starts" {
+    let ind = read_indirect("12 0 obj\n<< /Length 3 >>\nstream\r\nabc\nendstream", 0)?
+    assert ind.num == 12
+    assert ind.obj is .Stream { at: 33, .. }
+}

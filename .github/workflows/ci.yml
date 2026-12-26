@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.23
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            host: macos-arm64
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+          - os: ubuntu-24.04
+            host: linux-x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          archive="blood-$BLOOD_VERSION-${{ matrix.host }}.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: blood check
+      - run: blood test
+      - run: blood build --release
+
+      - name: Smoke-test the binary
+        run: |
+          set -euo pipefail
+          ./bpdf --version
+          echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ./bpdf mcp | grep -q pdf_to_markdown

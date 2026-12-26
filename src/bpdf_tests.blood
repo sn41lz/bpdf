@@ -1,0 +1,96 @@
+namespace bpdf
+
+/// Runs `bpdf args` over an in-memory disk holding `r.pdf`; answers the status, stdout and stderr.
+priv fn cli(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write("r.pdf", fixture.report(true))?
+    std.sys.Fs.write("bad.pdf", std.bytes.of_str("plain text"))?
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let status = run(args)
+    (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+test "md and text honour --pages" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let all = cli(["md", "r.pdf"])?
+        assert all.0 == 0 && all.1.contains("# Annual Report") && all.1.contains("## Method")
+        let two = cli(["md", "r.pdf", "--pages", "2"])?
+        assert !two.1.contains("Annual") && two.1.contains("Method")
+        let one = cli(["text", "--pages=1-1", "r.pdf"])?
+        assert one.0 == 0 && one.1.starts_with("Annual Report\n") && !one.1.contains("Method")
+        // A range past the end is empty, not an error.
+        assert cli(["text", "r.pdf", "--pages", "9-"])?.1 == ""
+    }
+}
+
+test "info prints text and JSON" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let t = cli(["info", "r.pdf"])?
+        assert t.1.contains("Title:       Annual Report\n")
+        assert t.1.contains("Pages:       2\n")
+        assert t.1.contains("Created:     2024-01-31T12:00:00+01:00\n")
+        let j = cli(["info", "r.pdf", "--json"])?
+        let c = std.json.Cursor.new(j.1.trim())
+        assert c.field("title")?.as_str()? == "Annual Report"
+        assert c.field("author")?.as_str()? == "Ada Lovelace"
+        assert c.field("subject")?.as_str()? == "Testing"
+        assert c.field("creator")?.as_str()? == "fixture"
+        assert c.field("producer")?.as_str()? == "bpdf tests"
+        assert c.field("creation_date")?.as_str()? == "2024-01-31T12:00:00+01:00"
+        assert c.field("pages")?.as_u64()? == 2
+        assert c.field("file_size")?.as_u64()? == fixture.report(true).len()
+        assert c.field("keywords")?.raw()? .eq("null")
+    }
+}
+
+test "search ignores case, crosses line breaks and reports pages" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let t = cli(["search", "r.pdf", "SECOND line"])?
+        assert t.0 == 0 && t.1.starts_with("p.1: ") && t.1.contains("onto a second line, and")
+        let j = cli(["search", "r.pdf", "REPORT", "--json"])?
+        let c = std.json.Cursor.new(j.1.trim())
+        assert c.field("total")?.as_u64()? == 2
+        assert c.field("matches")?.index(1)?.field("page")?.as_u64()? == 2
+        // Latin-1 letters fold as well.
+        assert cli(["search", "r.pdf", "CAFÉ"])?.1.contains("Café Zanzibar")
+        assert cli(["search", "r.pdf", "absent"])?.1 == "no matches for \"absent\"\n"
+        assert cli(["search", "r.pdf", ""])?.1.starts_with("no matches")
+    }
+}
+
+test "mistakes get a message and the right status" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let missing = cli(["md", "nope.pdf"])?
+        assert missing.0 == 1 && missing.2 == "bpdf: nope.pdf: no such file\n" && missing.1 == ""
+        assert cli(["md", "bad.pdf"])?.2.contains("not a PDF file")
+        assert cli(["md", "bad.pdf"])?.0 == 1
+        assert cli([])?.0 == 2
+        assert cli(["frob"])?.0 == 2
+        assert cli(["md"])?.0 == 2
+        assert cli(["md", "r.pdf", "--frob"])?.0 == 2
+        assert cli(["md", "r.pdf", "--pages"])?.0 == 2
+        assert cli(["md", "r.pdf", "--pages", "5-1"])?.0 == 2
+        assert cli(["info", "r.pdf", "--pages", "1"])?.0 == 2
+        assert cli(["search", "r.pdf"])?.0 == 2
+        assert cli(["--help"])?.1.contains("bpdf search")
+        assert cli(["--version"])?.1 == "bpdf $VERSION\n"
+    }
+}
+
+test "page sets" {
+    let s = reader.PageSet.parse("1,3-4,8-")?
+    assert s.contains(1) && !s.contains(2) && s.contains(4) && !s.contains(7) && s.contains(900)
+    assert reader.PageSet.parse("-2")?.contains(1)
+    for bad in ["", "0", "a", "1-2-3", "-", "1,,2", "+1", "99999999999999999999999"] {
+        assert (try reader.PageSet.parse(bad)).is_err()
+    }
+}
+
+test "dates become ISO 8601 when they can" {
+    assert reader.iso_date("D:20240131120000+01'00'") == "2024-01-31T12:00:00+01:00"
+    assert reader.iso_date("D:20240131120000Z") == "2024-01-31T12:00:00Z"
+    assert reader.iso_date("D:20240131") == "2024-01-31"
+    assert reader.iso_date("D:2024") == "2024"
+    assert reader.iso_date("last Tuesday") == "last Tuesday"
+    assert reader.iso_date("") == ""
+}

@@ -1,0 +1,123 @@
+namespace pdf
+
+test "line operators move down the page" {
+    let c = "BT /F1 12 Tf 14 TL 72 700 Td (a) Tj T* (b) Tj (c) ' 1 2 (d e) \" 0 -14 TD (f) Tj T* (g) Tj ET"
+    assert fixture.text_of(fixture.page(c))? == "a\nb\nc\nd e\nf\ng\n"
+}
+
+test "TJ kerning joins letters and wide gaps become spaces" {
+    let c = "BT /F1 12 Tf 72 700 Td [(W) 80 (orld) -300 (peace) -20 (ful)] TJ ET"
+    assert fixture.text_of(fixture.page(c))? == "World peaceful\n"
+}
+
+test "separately placed words get spaces by position" {
+    let c = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (left) Tj 1 0 0 1 140 700 Tm (right) Tj ET"
+    assert fixture.text_of(fixture.page(c))? == "left right\n"
+}
+
+test "words drawn right to left come out in reading order" {
+    let c = "BT /F1 12 Tf 1 0 0 1 140 700 Tm (world) Tj 1 0 0 1 72 700 Tm (hello) Tj ET"
+    assert fixture.text_of(fixture.page(c))? == "hello world\n"
+}
+
+test "text drawn twice to look bold appears once" {
+    let c = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Title) Tj 1 0 0 1 72.3 700 Tm (Title) Tj ET"
+    assert fixture.text_of(fixture.page(c))? == "Title\n"
+}
+
+test "WinAnsi bytes, ligatures and superscripts" {
+    let c = "BT /F1 12 Tf 72 700 Td (\\223Ni\\361o\\224 \\200 5) Tj /F1 7 Tf 5 Ts (2) Tj ET"
+    assert fixture.text_of(fixture.page(c))? == "“Niño” € 52\n"
+}
+
+test "q and Q restore the font, and cm scales sizes" {
+    let c = "q /F1 12 Tf q 2 0 0 2 0 0 cm /F1 99 Tf Q BT 72 700 Td (kept) Tj ET Q"
+    let doc = Doc.open(fixture.page(c))?
+    let fonts = FontSet.new()
+    let page = page_text(mut doc, mut fonts, doc.pages()?[0])
+    assert page.spans.len() == 1
+    assert page.spans[0].size == 12.0
+}
+
+test "inline images are skipped" {
+    let c = "BI /W 2 /H 2 /BPC 8 /CS /G ID (EI) \u{1}\u{2} EI BT /F1 12 Tf 72 700 Td (after) Tj ET"
+    assert fixture.text_of(fixture.page(c))? == "after\n"
+}
+
+test "form XObjects run with their own matrix, and self-reference ends" {
+    let b = fixture.Builder.new(true)
+    let _ = b.add("<< /Type /Catalog /Pages 2 0 R >>")
+    let _ = b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _ = b.add("<< /Type /Page /Contents 4 0 R /Resources << ${fixture.FONTS} /XObject << /Fm 5 0 R >> >> >>")
+    let _ = b.stream("", "BT /F1 12 Tf 72 700 Td (page) Tj ET /Fm Do")
+    let _ = b.stream("/Type /XObject /Subtype /Form /Matrix [1 0 0 1 0 -100]", "BT /F1 12 Tf 72 700 Td (form) Tj ET /Fm Do")
+    let text = fixture.text_of(fixture.Builder.finish(move b, "/Root 1 0 R"))?
+    assert text.starts_with("page\n\nform\n")
+}
+
+/// One page of `content` whose font F is object 5.
+priv fn with_font(font: str, content: str, stream: str) -> Vec<u8> {
+    let b = fixture.Builder.new(true)
+    let _ = b.add("<< /Type /Catalog /Pages 2 0 R >>")
+    let _ = b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _ = b.add("<< /Type /Page /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>")
+    let _ = b.stream("", content)
+    let _ = b.add(font)
+    let _ = b.stream("", stream)
+    fixture.Builder.finish(move b, "/Root 1 0 R")
+}
+
+const CMAP: str = """
+    /CIDInit /ProcSet findresource begin begincmap
+    1 begincodespacerange <0000> <FFFF> endcodespacerange
+    2 beginbfchar <0001> <0048> <0002> <00660066> endbfchar
+    2 beginbfrange <0010> <0012> <0061> <0020> <0021> [<4E16> <D83DDE00>] endbfrange
+    endcmap end
+    """
+
+test "Type0 fonts decode through ToUnicode, ligatures and surrogates included" {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType2 /DW 500 /W [1 [700 600] 16 18 550] >>] /ToUnicode 6 0 R >>"
+    let text = fixture.text_of(with_font(font, "BT /F 12 Tf 72 700 Td <000100020010001100120020002100FF> Tj ET", CMAP))?
+    // The last code has no mapping, and says so.
+    assert text == "Hffabc世😀\u{FFFD}\n"
+}
+
+test "Differences and uniXXXX names override the base encoding" {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /eacute /fi 67 /uni20AC /a.alt] >> >>"
+    assert fixture.text_of(with_font(font, "BT /F 12 Tf 72 700 Td (ABCDE) Tj ET", ""))? == "éfi€aE\n"
+}
+
+test "an embedded Type 1 font's own encoding is used when the PDF gives none" {
+    let program = "%!PS-AdobeFont\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 1 /Omega put\ndup 2 /fl put\nreadonly def\ncurrentdict end"
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /X /FontDescriptor << /Flags 4 /FontFile 6 0 R >> >>"
+    assert fixture.text_of(with_font(font, "BT /F 12 Tf 72 700 Td (\\001\\002x) Tj ET", program))? == "Ωflx\n"
+}
+
+test "a CFF font's own encoding is read from the font program" {
+    // Header, name INDEX, top DICT INDEX (charset at 38, encoding at 43), string INDEX, global subrs.
+    let cff: Vec<u8> = [1, 0, 4, 1]
+    cff.push_bytes([0, 1, 1, 1, 2, 'X'])
+    cff.push_bytes([0, 1, 1, 1, 5, 177, 15, 182, 16])
+    cff.push_bytes([0, 1, 1, 1, 8, 'u', 'n', 'i', '2', '0', 'A', 'C'])
+    cff.push_bytes([0, 0])
+    while cff.len() < 38 { cff.push(0) }
+    // Charset format 0: glyph 1 is SID 109 (fi), glyph 2 is SID 391, the first custom string.
+    cff.push_bytes([0, 0, 109, 1, 135])
+    // Encoding format 0: two codes, 1 and 2.
+    cff.push_bytes([0, 2, 1, 2])
+    let font = Font { wide: false, map: Vec.filled(256, 0), multi: [], widths: [], default_width: 0.0, bold: false, mono: false }
+    cff_encoding(cff, glyph_table(), mut font)
+    assert font.map[1] == 0xFB01
+    assert font.map[2] == 0x20AC
+    // Cutting the font anywhere is harmless.
+    for n in 0..cff.len() { cff_encoding(cff.view_of()[..n], glyph_table(), mut font) }
+}
+
+test "text strings decode UTF-16, UTF-8 and PDFDocEncoding" {
+    let wide: Vec<u8> = [0xFE, 0xFF, 0x00, 0x48, 0x00, 0xE9, 0xD8, 0x3D, 0xDE, 0x00]
+    assert text_string(wide) == "Hé😀"
+    let utf8: Vec<u8> = [0xEF, 0xBB, 0xBF, 0xC3, 0xA9]
+    assert text_string(utf8) == "é"
+    let doc: Vec<u8> = ['a', 0x84, 0xE9, 0xA0]
+    assert text_string(doc) == "a—é€"
+}

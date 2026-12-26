@@ -1,0 +1,110 @@
+namespace mcp
+
+/// Sends one request and answers the reply, or "" if there is none.
+priv fn ask(line: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("r.pdf", fixture.report(true))?
+    handle(line) ?? ""
+}
+
+/// The text of a tool result.
+priv fn tool(name: str, args: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let reply = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")?
+    std.json.Cursor.new(reply).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+}
+
+priv fn error_code(reply: str) -> i64 fails { std.json.Bad } {
+    std.json.Cursor.new(reply).field("error")?.field("code")?.as_i64()?
+}
+
+test "initialize negotiates the version" {
+    provide { std.sys.MemFs } {
+        let r = ask(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#)?
+        let c = std.json.Cursor.new(r).field("result")?
+        assert c.field("protocolVersion")?.as_str()? == "2024-11-05"
+        assert c.field("serverInfo")?.field("name")?.as_str()? == "bpdf"
+        let newer = ask(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#)?
+        assert newer.contains(LATEST)
+    }
+}
+
+test "tools/list describes the four tools" {
+    provide { std.sys.MemFs } {
+        let r = ask(r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#)?
+        let tools = std.json.Cursor.new(r).field("result")?.field("tools")?
+        let names: Vec<str> = []
+        while tools.next_elem()? is .Some(t) {
+            names.push(t.field("name")?.as_str()?)
+            assert t.field("inputSchema")?.field("type")?.as_str()? == "object"
+        }
+        assert std.text.join(names, " ") == "pdf_info pdf_to_markdown pdf_extract_text pdf_search"
+    }
+}
+
+test "each tool answers" {
+    provide { std.sys.MemFs } {
+        let info = tool("pdf_info", r#"{"path":"r.pdf"}"#)?
+        assert std.json.Cursor.new(info).field("pages")?.as_u64()? == 2
+        assert tool("pdf_to_markdown", r#"{"path":"r.pdf"}"#)?.starts_with("# Annual Report\n\n")
+        assert tool("pdf_to_markdown", r#"{"path":"r.pdf","pages":"2"}"#)?.starts_with("# Method\n\n")
+        assert tool("pdf_extract_text", r#"{"path":"r.pdf","pages":"1"}"#)?.starts_with("Annual Report\n")
+        let found = std.json.Cursor.new(tool("pdf_search", r#"{"path":"r.pdf","query":"costs"}"#)?)
+        assert found.field("total")?.as_u64()? == 1
+    }
+}
+
+test "tool failures are results the model can read" {
+    provide { std.sys.MemFs } {
+        let r = ask(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pdf_info","arguments":{"path":"no.pdf"}}}"#)?
+        let c = std.json.Cursor.new(r)
+        assert c.field("id")?.as_u64()? == 5
+        assert c.field("result")?.field("isError")?.as_bool()?
+        assert r.contains("no.pdf: no such file")
+        assert tool("pdf_info", "{}")?.contains("missing required argument: path")
+        assert tool("pdf_search", r#"{"path":"r.pdf"}"#)?.contains("missing required argument: query")
+        assert tool("pdf_to_markdown", r#"{"path":"r.pdf","pages":"x"}"#)?.contains("invalid pages")
+    }
+}
+
+test "protocol errors use the JSON-RPC codes" {
+    provide { std.sys.MemFs } {
+        assert error_code(ask("{nope")?)? == -32700
+        assert error_code(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"} trailing")?)? == -32700
+        assert error_code(ask(r#"{"id":1}"#)?)? == -32600
+        assert error_code(ask("[]")?)? == -32600
+        assert error_code(ask("42")?)? == -32600
+        assert error_code(ask(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#)?)? == -32601
+        assert error_code(ask(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rm"}}"#)?)? == -32602
+        assert error_code(ask(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#)?)? == -32602
+    }
+}
+
+test "notifications get no reply, and ids come back exactly" {
+    provide { std.sys.MemFs } {
+        assert ask(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)? == ""
+        assert ask(r#"{"jsonrpc":"2.0","id":"x\"y","method":"ping"}"#)? == r#"{"jsonrpc":"2.0","id":"x\"y","result":{}}"#
+        let batch = ask(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"n"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#)?
+        assert batch == r#"[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":2,"result":{}}]"#
+    }
+}
+
+test "a whole session over stdin and stdout" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("r.pdf", fixture.report(true))?
+        std.sys.Stdio.Capture.feed_text("""
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
+            {"jsonrpc":"2.0","method":"notifications/initialized"}
+
+            {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+            {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pdf_to_markdown","arguments":{"path":"r.pdf"}}}
+            """)
+        assert bpdf.run(["mcp"]) == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+        assert lines.len() == 3
+        for i in 0..3 {
+            let c = std.json.Cursor.new(lines[i])
+            assert c.field("id")?.as_u64()? == i + 1
+            assert c.field("jsonrpc")?.as_str()? == "2.0"
+        }
+        assert lines[2].contains("# Annual Report")
+    }
+}

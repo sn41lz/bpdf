@@ -1,0 +1,318 @@
+/// Character encodings, Adobe glyph names, and the metrics of the standard 14 fonts.
+namespace pdf
+
+/// WinAnsiEncoding, codes 128 to 255.
+const WIN_HIGH: [u16; 128] = [
+    8364, 8226, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249,
+    338, 8226, 381, 8226, 8226, 8216, 8217, 8220, 8221, 8226, 8211, 8212,
+    732, 8482, 353, 8250, 339, 8226, 382, 376, 160, 161, 162, 163,
+    164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187,
+    188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199,
+    200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211,
+    212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235,
+    236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247,
+    248, 249, 250, 251, 252, 253, 254, 255,
+]
+
+/// MacRomanEncoding, codes 128 to 255.
+const MAC_HIGH: [u16; 128] = [
+    196, 197, 199, 201, 209, 214, 220, 225, 224, 226, 228, 227,
+    229, 231, 233, 232, 234, 235, 237, 236, 238, 239, 241, 243,
+    242, 244, 246, 245, 250, 249, 251, 252, 8224, 176, 162, 163,
+    167, 8226, 182, 223, 174, 169, 8482, 180, 168, 8800, 198, 216,
+    8734, 177, 8804, 8805, 165, 181, 8706, 8721, 8719, 960, 8747, 170,
+    186, 937, 230, 248, 191, 161, 172, 8730, 402, 8776, 8710, 171,
+    187, 8230, 160, 192, 195, 213, 338, 339, 8211, 8212, 8220, 8221,
+    8216, 8217, 247, 9674, 255, 376, 8260, 8364, 8249, 8250, 64257, 64258,
+    8225, 183, 8218, 8222, 8240, 194, 202, 193, 203, 200, 205, 206,
+    207, 204, 211, 212, 63743, 210, 218, 219, 217, 305, 710, 732,
+    175, 728, 729, 730, 184, 733, 731, 711,
+]
+
+/// StandardEncoding, codes 128 to 255; 0 is unassigned.
+const STD_HIGH: [u16; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 161, 162, 163,
+    8260, 165, 402, 167, 164, 39, 8220, 171, 8249, 8250, 64257, 64258,
+    0, 8211, 8224, 8225, 183, 0, 182, 8226, 8218, 8222, 8221, 187,
+    8230, 8240, 0, 191, 0, 96, 180, 710, 732, 175, 728, 729,
+    168, 0, 730, 184, 0, 733, 731, 711, 8212, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 198, 0, 170, 0, 0, 0, 0, 321, 216, 338, 186,
+    0, 0, 0, 0, 0, 230, 0, 0, 0, 305, 0, 0,
+    322, 248, 339, 223, 0, 0, 0, 0,
+]
+
+/// PDFDocEncoding, codes 24 to 31.
+const DOC_LOW: [u16; 8] = [
+    728, 711, 710, 729, 733, 731, 730, 732,
+]
+
+/// PDFDocEncoding, codes 128 to 160; the rest match Latin-1.
+const DOC_HIGH: [u16; 33] = [
+    8226, 8224, 8225, 8230, 8212, 8211, 402, 8260, 8249, 8250, 8722, 8240,
+    8222, 8220, 8221, 8216, 8217, 8218, 8482, 64257, 64258, 321, 338, 352,
+    376, 381, 305, 322, 339, 353, 382, 0, 8364,
+]
+
+/// Advance widths of Helvetica, codes 32 to 126, in thousandths of an em.
+const HELVETICA: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584,
+    278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722,
+    722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278,
+    278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
+    556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500,
+    278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+]
+
+/// Advance widths of Helvetica-Bold, codes 32 to 126.
+const HELVETICA_BOLD: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584,
+    278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722,
+    722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333,
+    278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611,
+    611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556,
+    333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+]
+
+/// Advance widths of Times-Roman, codes 32 to 126.
+const TIMES: [u16; 95] = [
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564,
+    250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667,
+    722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+    556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333,
+    278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500,
+    500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389,
+    278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+]
+
+/// Advance widths of Times-Bold, codes 32 to 126.
+const TIMES_BOLD: [u16; 95] = [
+    250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570,
+    250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722,
+    722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778,
+    611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333,
+    278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500,
+    556, 278, 333, 556, 278, 833, 556, 500, 556, 556, 444, 389,
+    333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+]
+
+/// Glyph names and their code points in hex. One-letter names stand for themselves.
+const GLYPHS: str = """
+    space 20 exclam 21 quotedbl 22 numbersign 23 dollar 24 percent 25 ampersand 26 quotesingle 27 parenleft 28
+    parenright 29 asterisk 2A plus 2B comma 2C hyphen 2D period 2E slash 2F zero 30 one 31 two 32 three 33
+    four 34 five 35 six 36 seven 37 eight 38 nine 39 colon 3A semicolon 3B less 3C equal 3D greater 3E
+    question 3F at 40 bracketleft 5B backslash 5C bracketright 5D asciicircum 5E underscore 5F grave 60
+    braceleft 7B bar 7C braceright 7D asciitilde 7E nbspace A0 exclamdown A1 cent A2 sterling A3 currency A4
+    yen A5 brokenbar A6 section A7 dieresis A8 copyright A9 ordfeminine AA guillemotleft AB logicalnot AC
+    sfthyphen AD registered AE macron AF degree B0 plusminus B1 twosuperior B2 threesuperior B3 acute B4 mu B5
+    paragraph B6 periodcentered B7 middot B7 cedilla B8 onesuperior B9 ordmasculine BA guillemotright BB
+    onequarter BC onehalf BD threequarters BE questiondown BF multiply D7 divide F7 Eth D0 eth F0 Thorn DE
+    thorn FE germandbls DF AE C6 ae E6 Oslash D8 oslash F8 OE 152 oe 153 Lslash 141 lslash 142 dotlessi 131
+    dotlessj 237 Dcroat 110 dcroat 111 Hbar 126 hbar 127 kgreenlandic 138 Eng 14A eng 14B Tbar 166 tbar 167
+    longs 17F florin 192 circumflex 2C6 caron 2C7 breve 2D8 dotaccent 2D9 ring 2DA ogonek 2DB tilde 2DC
+    hungarumlaut 2DD endash 2013 emdash 2014 quoteleft 2018 quoteright 2019 quotesinglbase 201A
+    quotedblleft 201C quotedblright 201D quotedblbase 201E dagger 2020 daggerdbl 2021 bullet 2022
+    ellipsis 2026 perthousand 2030 guilsinglleft 2039 guilsinglright 203A fraction 2044 Euro 20AC euro 20AC
+    trademark 2122 minus 2212 ff FB00 fi FB01 fl FB02 ffi FB03 ffl FB04 f_f FB00 f_i FB01 f_l FB02 f_f_i FB03
+    f_f_l FB04 Alpha 391 Beta 392 Gamma 393 Delta 394 Epsilon 395 Zeta 396 Eta 397 Theta 398 Iota 399
+    Kappa 39A Lambda 39B Mu 39C Nu 39D Xi 39E Omicron 39F Pi 3A0 Rho 3A1 Sigma 3A3 Tau 3A4 Upsilon 3A5 Phi 3A6
+    Chi 3A7 Psi 3A8 Omega 3A9 alpha 3B1 beta 3B2 gamma 3B3 delta 3B4 epsilon 3B5 epsilon1 3F5 zeta 3B6 eta 3B7
+    theta 3B8 theta1 3D1 iota 3B9 kappa 3BA lambda 3BB nu 3BD xi 3BE omicron 3BF pi 3C0 pi1 3D6 rho 3C1
+    rho1 3F1 sigma 3C3 sigma1 3C2 tau 3C4 upsilon 3C5 phi 3C6 phi1 3D5 chi 3C7 psi 3C8 omega 3C9 omega1 3D6
+    infinity 221E partialdiff 2202 summation 2211 product 220F integral 222B radical 221A approxequal 2248
+    notequal 2260 lessequal 2264 greaterequal 2265 lozenge 25CA element 2208 notelement 2209 emptyset 2205
+    intersection 2229 union 222A logicaland 2227 logicalor 2228 universal 2200 existential 2203 gradient 2207
+    similar 223C equivalence 2261 congruent 2245 proportional 221D perpendicular 22A5 propersubset 2282
+    propersuperset 2283 reflexsubset 2286 reflexsuperset 2287 circleplus 2295 circlemultiply 2297 dotmath 22C5
+    asteriskmath 2217 angbracketleft 27E8 angbracketright 27E9 negationslash 338 prime 2032 minute 2032
+    second 2033 arrowleft 2190 arrowup 2191 arrowright 2192 arrowdown 2193 arrowboth 2194 arrowdblleft 21D0
+    arrowdblright 21D2 arrowdblboth 21D4 mapsto 21A6 openbullet 25E6 blacksquare 25A0 square 25A1
+    triangleright 25B7 checkmark 2713 visiblespace 2423 ell 2113 aleph 2135 Ifractur 2111 Rfractur 211C
+    weierstrass 2118 Agrave C0 Aacute C1 Acircumflex C2 Atilde C3 Amacron 100 Abreve 102 Adotaccent 226
+    Adieresis C4 Aring C5 Acaron 1CD Aogonek 104 Bdotaccent 1E02 Cacute 106 Ccircumflex 108 Cdotaccent 10A
+    Ccaron 10C Ccommaaccent C7 Ccedilla C7 Ddotaccent 1E0A Dcaron 10E Dcommaaccent 1E10 Dcedilla 1E10
+    Egrave C8 Eacute C9 Ecircumflex CA Etilde 1EBC Emacron 112 Ebreve 114 Edotaccent 116 Edieresis CB
+    Ecaron 11A Ecommaaccent 228 Ecedilla 228 Eogonek 118 Fdotaccent 1E1E Gacute 1F4 Gcircumflex 11C
+    Gmacron 1E20 Gbreve 11E Gdotaccent 120 Gcaron 1E6 Gcommaaccent 122 Gcedilla 122 Hcircumflex 124
+    Hdotaccent 1E22 Hdieresis 1E26 Hcaron 21E Hcommaaccent 1E28 Hcedilla 1E28 Igrave CC Iacute CD
+    Icircumflex CE Itilde 128 Imacron 12A Ibreve 12C Idotaccent 130 Idieresis CF Icaron 1CF Iogonek 12E
+    Jcircumflex 134 Kacute 1E30 Kcaron 1E8 Kcommaaccent 136 Kcedilla 136 Lacute 139 Lcaron 13D
+    Lcommaaccent 13B Lcedilla 13B Macute 1E3E Mdotaccent 1E40 Ngrave 1F8 Nacute 143 Ntilde D1 Ndotaccent 1E44
+    Ncaron 147 Ncommaaccent 145 Ncedilla 145 Ograve D2 Oacute D3 Ocircumflex D4 Otilde D5 Omacron 14C
+    Obreve 14E Odotaccent 22E Odieresis D6 Ohungarumlaut 150 Ocaron 1D1 Oogonek 1EA Pacute 1E54
+    Pdotaccent 1E56 Racute 154 Rdotaccent 1E58 Rcaron 158 Rcommaaccent 156 Rcedilla 156 Sacute 15A
+    Scircumflex 15C Sdotaccent 1E60 Scaron 160 Scommaaccent 218 Scedilla 15E Tdotaccent 1E6A Tcaron 164
+    Tcommaaccent 21A Tcedilla 162 Ugrave D9 Uacute DA Ucircumflex DB Utilde 168 Umacron 16A Ubreve 16C
+    Udieresis DC Uring 16E Uhungarumlaut 170 Ucaron 1D3 Uogonek 172 Vtilde 1E7C Wgrave 1E80 Wacute 1E82
+    Wcircumflex 174 Wdotaccent 1E86 Wdieresis 1E84 Xdotaccent 1E8A Xdieresis 1E8C Ygrave 1EF2 Yacute DD
+    Ycircumflex 176 Ytilde 1EF8 Ymacron 232 Ydotaccent 1E8E Ydieresis 178 Zacute 179 Zcircumflex 1E90
+    Zdotaccent 17B Zcaron 17D agrave E0 aacute E1 acircumflex E2 atilde E3 amacron 101 abreve 103
+    adotaccent 227 adieresis E4 aring E5 acaron 1CE aogonek 105 bdotaccent 1E03 cacute 107 ccircumflex 109
+    cdotaccent 10B ccaron 10D ccommaaccent E7 ccedilla E7 ddotaccent 1E0B dcaron 10F dcommaaccent 1E11
+    dcedilla 1E11 egrave E8 eacute E9 ecircumflex EA etilde 1EBD emacron 113 ebreve 115 edotaccent 117
+    edieresis EB ecaron 11B ecommaaccent 229 ecedilla 229 eogonek 119 fdotaccent 1E1F gacute 1F5
+    gcircumflex 11D gmacron 1E21 gbreve 11F gdotaccent 121 gcaron 1E7 gcommaaccent 123 gcedilla 123
+    hcircumflex 125 hdotaccent 1E23 hdieresis 1E27 hcaron 21F hcommaaccent 1E29 hcedilla 1E29 igrave EC
+    iacute ED icircumflex EE itilde 129 imacron 12B ibreve 12D idieresis EF icaron 1D0 iogonek 12F
+    jcircumflex 135 jcaron 1F0 kacute 1E31 kcaron 1E9 kcommaaccent 137 kcedilla 137 lacute 13A lcaron 13E
+    lcommaaccent 13C lcedilla 13C macute 1E3F mdotaccent 1E41 ngrave 1F9 nacute 144 ntilde F1 ndotaccent 1E45
+    ncaron 148 ncommaaccent 146 ncedilla 146 ograve F2 oacute F3 ocircumflex F4 otilde F5 omacron 14D
+    obreve 14F odotaccent 22F odieresis F6 ohungarumlaut 151 ocaron 1D2 oogonek 1EB pacute 1E55
+    pdotaccent 1E57 racute 155 rdotaccent 1E59 rcaron 159 rcommaaccent 157 rcedilla 157 sacute 15B
+    scircumflex 15D sdotaccent 1E61 scaron 161 scommaaccent 219 scedilla 15F tdotaccent 1E6B tdieresis 1E97
+    tcaron 165 tcommaaccent 21B tcedilla 163 ugrave F9 uacute FA ucircumflex FB utilde 169 umacron 16B
+    ubreve 16D udieresis FC uring 16F uhungarumlaut 171 ucaron 1D4 uogonek 173 vtilde 1E7D wgrave 1E81
+    wacute 1E83 wcircumflex 175 wdotaccent 1E87 wdieresis 1E85 wring 1E98 xdotaccent 1E8B xdieresis 1E8D
+    ygrave 1EF3 yacute FD ycircumflex 177 ytilde 1EF9 ymacron 233 ydotaccent 1E8F ydieresis FF yring 1E99
+    zacute 17A zcircumflex 1E91 zdotaccent 17C zcaron 17E Idot 130
+    """
+
+@derive(Copy, Eq)
+pub enum Base {
+    Standard
+    Win
+    Mac
+}
+
+/// The code point of `code` under a base encoding; 0 when unassigned.
+pub fn base_char(base: Base, code: u8) -> u32 {
+    if code < 32 { return 0 }
+    if code < 128 {
+        if base is .Standard {
+            if code == '\'' { return 0x2019 }
+            if code == '`' { return 0x2018 }
+        }
+        return code.to_u32()
+    }
+    let i = code.to_u64() - 128
+    match base {
+        .Standard => STD_HIGH[i].to_u32(),
+        .Win => WIN_HIGH[i].to_u32(),
+        .Mac => MAC_HIGH[i].to_u32(),
+    }
+}
+
+/// The glyph-name table, built once per document that needs it.
+pub fn glyph_table() -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let words: Vec<str> = []
+    for line in GLYPHS.lines() {
+        for w in line.split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+    }
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        let cp = std.num.parse_u64_radix(words[i + 1], 16) ?? 0
+        out.insert(words[i].clone(), cp.to_u32())
+        i += 2
+    }
+    out
+}
+
+/// The code point a glyph name stands for: a listed name, one letter, `uniXXXX` or `uXXXX`.
+pub fn glyph_char(table: Map<str, u32>, name: str) -> u32 {
+    if table.lookup(name) is .Some(cp) { return cp }
+    let b: [u8] = name
+    let end = std.bytes.find_byte(b, 0, b.len(), '.')
+    if end == 0 { return 0 }
+    // "a.alt" and "one.oldstyle" are variants of the part before the dot.
+    if end < b.len() { return glyph_char(table, std.text.from_utf8_lossy(b[..end])) }
+    if b.len() == 1 { return b[0].to_u32() }
+    let skip: u64 = if b.len() >= 7 && name.starts_with("uni") { 3 } else if b.len() >= 5 && b[0] == 'u' { 1 } else { 0 }
+    if skip == 0 { return 0 }
+    let cp: u32 = 0
+    let stop = if skip == 3 { 7 } else { std.num.min(b.len(), 7) }
+    for i in skip..stop {
+        let .Some(h) = hex_val(b[i]) else { return 0 }
+        cp = cp * 16 + h.to_u32()
+    }
+    cp
+}
+
+/// Decodes a text string from /Info: UTF-16 or UTF-8 with a byte order mark, else PDFDocEncoding.
+pub fn text_string(b: [u8]) -> str {
+    let n = b.len()
+    if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { return std.text.from_utf8_lossy(b[3..]) }
+    let out: Vec<u8> = []
+    if n >= 2 && (b[0] == 0xFE && b[1] == 0xFF || b[0] == 0xFF && b[1] == 0xFE) {
+        push_utf16(b[2..], b[0] == 0xFE, mut out)
+        return std.text.from_utf8_lossy(out)
+    }
+    for c in b {
+        let cp: u32 = if c >= 24 && c < 32 {
+            DOC_LOW[c.to_u64() - 24].to_u32()
+        } else if c >= 128 && c <= 160 {
+            DOC_HIGH[c.to_u64() - 128].to_u32()
+        } else {
+            c.to_u32()
+        }
+        if cp != 0 { push_char(cp, mut out) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Appends UTF-16 text as UTF-8; an unpaired surrogate becomes U+FFFD.
+pub fn push_utf16(b: [u8], big: bool, mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let u = unit(b, i, big)
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < b.len() {
+            let lo = unit(b, i, big)
+            if lo >= 0xDC00 && lo < 0xE000 {
+                i += 2
+                push_char(0x10000 + (u - 0xD800) * 1024 + (lo - 0xDC00), mut out)
+                continue
+            }
+        }
+        push_char(u, mut out)
+    }
+}
+
+priv fn unit(b: [u8], i: u64, big: bool) -> u32 {
+    if big { b[i].to_u32() * 256 + b[i + 1].to_u32() } else { b[i + 1].to_u32() * 256 + b[i].to_u32() }
+}
+
+/// Appends one code point as clean text: ligatures are spelled out and odd spaces become plain ones.
+pub fn push_char(cp: u32, mut out: Vec<u8>) {
+    if cp < 0x80 {
+        if cp >= 32 && cp != 127 {
+            out.push(cp.to_u8())
+        } else if cp == 9 || cp == 10 || cp == 13 {
+            out.push(' ')
+        }
+        return
+    }
+    if cp == 0xA0 || cp >= 0x2000 && cp <= 0x200A || cp == 0x202F {
+        out.push(' ')
+    } else if cp == 0xAD {
+        out.push('-')
+    } else if cp >= 0x200B && cp <= 0x200F || cp == 0xFEFF {
+        // Zero-width marks carry nothing a reader can see.
+    } else if cp >= 0xFB00 && cp <= 0xFB06 {
+        let s = match cp {
+            0xFB00 => "ff",
+            0xFB01 => "fi",
+            0xFB02 => "fl",
+            0xFB03 => "ffi",
+            0xFB04 => "ffl",
+            _ => "st",
+        }
+        out.push_str(s)
+    } else if cp >= 0xD800 && cp < 0xE000 || cp > 0x10FFFF {
+        let _ = out.push_scalar(0xFFFD)
+    } else {
+        let _ = out.push_scalar(cp)
+    }
+}

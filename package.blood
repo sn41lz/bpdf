@@ -1,0 +1,6 @@
+Package {
+    name: "bpdf"
+    entry: "bpdf.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Stdio, .Env]
+}

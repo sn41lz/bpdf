@@ -1,0 +1,106 @@
+namespace pdf
+
+test "a compressed file reads the same as an uncompressed one" {
+    assert fixture.report(true).len() != fixture.report(false).len()
+    assert fixture.text_of(fixture.report(true))? == fixture.text_of(fixture.report(false))?
+}
+
+test "cross-reference streams, object streams and predictors" {
+    let doc = Doc.open(fixture.modern())?
+    assert !doc.rebuilt
+    let i = reader.info(mut doc)?
+    assert i.title == "Packed"
+    assert i.pages == 1
+    assert reader.plain(mut doc, reader.PageSet.all())? == "Hello from an object stream\n"
+}
+
+test "a damaged cross-reference table is rebuilt" {
+    let want = fixture.text_of(fixture.report(true))?
+    assert fixture.text_of(fixture.patch(fixture.report(true), "startxref", "startxxxx"))? == want
+    assert fixture.text_of(fixture.patch(fixture.report(true), "\nxref\n", "\nxxxx\n"))? == want
+    // Every offset is off by some bytes.
+    assert fixture.text_of(fixture.patch(fixture.report(true), "%PDF-1.7\n", "%PDF-1.7\n%shifted\n"))? == want
+    // Object streams are found again too.
+    assert fixture.text_of(fixture.patch(fixture.modern(), "startxref", "startxxxx"))? == "Hello from an object stream\n"
+}
+
+test "leading junk before the header is ignored" {
+    let data: Vec<u8> = []
+    data.push_str("mail header\r\n\r\n")
+    data.push_bytes(fixture.report(true))
+    let doc = Doc.open(move data)?
+    assert !doc.rebuilt
+    assert doc.pages()?.len() == 2
+}
+
+test "nested page trees keep order and inherit resources and rotation" {
+    let b = fixture.Builder.new(true)
+    let _ = b.add("<< /Type /Catalog /Pages 2 0 R >>")
+    let _ = b.add("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 3 /Resources << ${fixture.FONTS} >> >>")
+    let _ = b.add("<< /Type /Pages /Parent 2 0 R /Kids [4 0 R 5 0 R] /Count 2 /Rotate 90 >>")
+    let _ = b.add("<< /Type /Page /Parent 3 0 R /Contents 7 0 R >>")
+    let _ = b.add("<< /Type /Page /Parent 3 0 R /Contents [8 0 R 9 0 R] /Rotate 0 >>")
+    let _ = b.add("<< /Type /Page /Parent 2 0 R /Contents 10 0 R >>")
+    let _ = b.stream("", "BT /F1 12 Tf 0 1 -1 0 300 72 Tm (one) Tj ET")
+    let _ = b.stream("", "BT /F1 12 Tf 72 700 Td (two")
+    let _ = b.stream("", ") Tj ET BT /F1 12 Tf 72 600 Td (again) Tj ET")
+    let _ = b.stream("", "BT /F1 12 Tf 72 700 Td (three) Tj ET")
+    let doc = Doc.open(fixture.Builder.finish(move b, "/Root 1 0 R"))?
+    let pages = doc.pages()?
+    assert pages.len() == 3
+    assert pages[0].rotate == 90 && pages[1].rotate == 0 && pages[2].rotate == 0
+    let text = reader.plain(mut doc, reader.PageSet.all())?
+    assert text.starts_with("one\n\u{C}two")
+    assert text.ends_with("again\n\u{C}three\n")
+}
+
+test "a page tree that loops still ends" {
+    let b = fixture.Builder.new(false)
+    let _ = b.add("<< /Type /Catalog /Pages 2 0 R >>")
+    let _ = b.add("<< /Type /Pages /Kids [2 0 R 3 0 R 2 0 R] /Count 9 >>")
+    let _ = b.add("<< /Type /Page /Parent 2 0 R >>")
+    let doc = Doc.open(fixture.Builder.finish(move b, "/Root 1 0 R"))?
+    assert doc.pages()?.len() == 1
+}
+
+test "an incremental update wins over the original" {
+    let data = fixture.document(["BT /F1 12 Tf 72 700 Td (old) Tj ET"], "/Title (Old)", false)
+    let mark = std.bytes.rfind(data, "startxref") ?? 0
+    let at = mark + 9
+    let prev = read_uint(data, mut at) ?? 0
+    let start = data.len()
+    data.push_str("3 0 obj\n<< /Title (New) >>\nendobj\n")
+    let table = data.len()
+    let digits = "$start"
+    let zeros = ""
+    for _ in digits.len()..10 { zeros.push("0") }
+    data.push_str("xref\n3 1\n$zeros$digits 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R /Info 3 0 R /Prev $prev >>\nstartxref\n$table\n%%EOF\n")
+    let doc = Doc.open(move data)?
+    assert !doc.rebuilt
+    assert reader.info(mut doc)?.title == "New"
+    assert reader.plain(mut doc, reader.PageSet.all())? == "old\n"
+}
+
+test "a wrong stream length falls back to endstream" {
+    let data = fixture.patch(fixture.page("BT /F1 12 Tf 72 700 Td (length lies) Tj ET"), "/Length 42", "/Length 7")
+    assert fixture.text_of(move data)? == "length lies\n"
+}
+
+test "files that cannot be read say why" {
+    assert (try Doc.open(std.bytes.of_str("hello"))).err() == .Some(Error.NotPdf)
+    assert (try Doc.open([])).err() == .Some(Error.NotPdf)
+    let locked = fixture.patch(fixture.report(false), "/Info 3 0 R", "/Info 3 0 R /Encrypt 3 0 R")
+    assert (try Doc.open(move locked)).err() == .Some(Error.Encrypted)
+    let empty = Doc.open(std.bytes.of_str("%PDF-1.4\nnothing here"))?
+    assert (try empty.pages()).err() == .Some(Error.NoPages)
+}
+
+test "every truncation of a file is survivable" {
+    let whole = fixture.report(true)
+    let n: u64 = 0
+    while n < whole.len() {
+        let _ = (try fixture.markdown_of(whole.slice(0, n))).is_ok()
+        n += 37
+    }
+    assert n >= whole.len()
+}

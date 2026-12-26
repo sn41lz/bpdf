@@ -1,0 +1,58 @@
+namespace pdf
+
+test "markdown has headings by size, joined paragraphs, lists and code" {
+    let want = """
+        # Annual Report
+
+        The first paragraph is long enough to wrap onto a second line, and it ends with a hyphenated word.
+
+        ## Results
+
+        - Revenue rose
+        - Costs fell
+
+        ## Method
+
+        Run the following command to rebuild every figure:
+
+        ```
+        make clean
+          make all
+        ```
+
+        Café Zanzibar closes the report.
+
+        """
+    assert fixture.markdown_of(fixture.report(true))? == want
+}
+
+test "text keeps the original lines" {
+    let text = fixture.text_of(fixture.report(true))?
+    assert text.contains("wrap onto a second\nline, and it ends with a hyphen-\nated word.")
+    assert text.contains("\u{C}Method")
+}
+
+test "a wrapped title is one heading" {
+    let c = "BT /F1 20 Tf 24 TL 72 700 Td (A Long Title That) Tj T* (Needs Two Lines) Tj ET BT /F1 11 Tf 72 600 Td (Body text goes here, and there is more of it than title.) Tj ET"
+    assert fixture.markdown_of(fixture.page(c))?.starts_with("# A Long Title That Needs Two Lines\n\nBody")
+}
+
+test "a short bold line in body size is a heading" {
+    let c = "BT /F2 11 Tf 13 TL 72 700 Td (SYNOPSIS) Tj /F1 11 Tf T* (The command reads a file and writes what it finds there.) Tj ET"
+    assert fixture.markdown_of(fixture.page(c))? == "## SYNOPSIS\n\nThe command reads a file and writes what it finds there.\n"
+}
+
+test "text that looks like markup is escaped" {
+    assert fixture.markdown_of(fixture.page("BT /F1 11 Tf 72 700 Td (# not a heading) Tj ET"))? == "\\# not a heading\n"
+}
+
+test "bare page numbers are dropped from markdown only" {
+    let c = "BT /F1 11 Tf 72 700 Td (Some body text.) Tj ET BT /F1 11 Tf 300 40 Td (- 12 -) Tj ET"
+    assert fixture.markdown_of(fixture.page(c))? == "Some body text.\n"
+    assert fixture.text_of(fixture.page(c))?.contains("- 12 -")
+}
+
+test "a blank page gives no text" {
+    assert fixture.markdown_of(fixture.page(""))? == ""
+    assert fixture.text_of(fixture.page("BT ET"))? == ""
+}

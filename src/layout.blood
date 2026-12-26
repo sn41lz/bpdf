@@ -1,0 +1,544 @@
+/// Groups positioned spans into lines, and lines into plain text or Markdown.
+namespace pdf
+
+/// One visual line of text.
+pub struct Line {
+    pub text: str
+    pub x0: f64
+    pub x1: f64
+    pub y: f64
+    pub size: f64
+    pub turn: u8
+    pub bold: bool
+    pub mono: bool
+    /// Set in columns, like a table row.
+    pub columns: bool
+}
+
+/// A gap wider than this many ems between two runs is a space.
+const SPACE_EM: f64 = 0.16
+
+/// Joins a page's spans into lines, keeping the order the page draws them in.
+pub fn page_lines(page: PageText) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = page.spans.len()
+    let i: u64 = 0
+    while i < n {
+        let base = page.spans[i]
+        let j = i + 1
+        while j < n && joins(base, page.spans[j]) {
+            // The largest text sets the baseline, so a leading superscript does not.
+            if page.spans[j].size > base.size * 1.05 { base = page.spans[j] }
+            j += 1
+        }
+        push_line(page, i, j, base, mut out)
+        i = j
+    }
+    out
+}
+
+priv fn joins(base: Span, s: Span) -> bool {
+    if s.turn != base.turn { return false }
+    let big = std.f64.max(base.size, s.size)
+    let small = std.f64.min(base.size, s.size)
+    // Only smaller text may sit off the baseline: that is a superscript or subscript.
+    let slack = if small < big * 0.85 { 0.5 } else { 0.25 }
+    (s.v - base.v).abs() <= big * slack
+}
+
+/// Orders finite floats.
+priv fn order(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn push_line(page: PageText, from: u64, to: u64, base: Span, mut out: Vec<Line>) {
+    let row: Vec<Span> = []
+    let ordered = true
+    for i in from..to {
+        let s = page.spans[i]
+        if row.len() > 0 && s.u0 < row[row.len() - 1].u0 { ordered = false }
+        row.push(s)
+    }
+    if !ordered { row.sort_by { a, b => order(a.u0, b.u0) } }
+    let text: Vec<u8> = []
+    let mono = true
+    let bold = true
+    // The line's size is that of most of its characters.
+    let best: u64 = 0
+    let size = base.size
+    let x1 = row[0].u1
+    let columns = false
+    for i in 0..row.len() {
+        let s = row[i]
+        let bytes = page.bytes.view_of()[s.from..s.to]
+        let blank = std.bytes.trim_ascii(bytes).is_empty()
+        if !blank {
+            if !s.mono { mono = false }
+            if !s.bold { bold = false }
+        }
+        if s.to - s.from > best && !blank {
+            best = s.to - s.from
+            size = s.size
+        }
+        if i > 0 {
+            let gap = s.u0 - x1
+            let em = std.f64.min(s.size, row[i - 1].size)
+            if gap > em * 1.5 { columns = true }
+            if s.mono && row[i - 1].mono {
+                // Columns matter in code, so a wide gap keeps its width.
+                let cells = std.f64.min((gap / (em * 0.6)).round(), 200.0).to_u64()
+                for _ in 0..cells { text.push(' ') }
+            } else if gap > em * SPACE_EM && !ends_space(text) && !(bytes.len() > 0 && bytes[0] == ' ') {
+                text.push(' ')
+            }
+        }
+        text.push_bytes(bytes)
+        x1 = std.f64.max(x1, s.u1)
+    }
+    if std.bytes.trim_ascii(text).is_empty() { return }
+    let lead: f64 = 0.0
+    if mono {
+        // Leading spaces become indentation, measured from where the text really starts.
+        for c in text {
+            if c != ' ' { break }
+            lead += 1.0
+        }
+    }
+    let clean = if mono { std.text.from_utf8_lossy(std.bytes.trim_ascii(text)) } else { squeeze(text) }
+    out.push(Line { text: clean, x0: row[0].u0 + lead * size * 0.6, x1, y: base.v, size, turn: base.turn, bold, mono, columns })
+}
+
+priv fn ends_space(b: Vec<u8>) -> bool { b.len() > 0 && b[b.len() - 1] == ' ' }
+
+/// Trims and collapses runs of spaces.
+priv fn squeeze(b: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for c in b {
+        if c == ' ' && (out.is_empty() || ends_space(out)) { continue }
+        out.push(c)
+    }
+    if ends_space(out) { out.truncate(out.len() - 1) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What a whole document's lines have in common, used to tell headings and paragraphs apart.
+pub struct Style {
+    /// The size most text is set in.
+    pub body: f64
+    /// Heading sizes, largest first.
+    pub headings: Vec<f64>
+    /// The usual baseline distance within a paragraph, in ems.
+    pub leading: f64
+    /// The width of a full line of body text.
+    pub measure: f64
+}
+
+const MAX_LEVELS: u64 = 4
+
+priv fn half_points(size: f64) -> u64 { std.f64.min((size * 2.0).round(), 4000.0).to_u64() }
+
+pub fn Style.of(pages: Vec<Vec<Line>>) -> Style {
+    let weight: Map<u64, u64> = Map.new()
+    for lines in pages {
+        for l in lines {
+            let k = half_points(l.size)
+            weight.insert(k, (weight.lookup(k) ?? 0) + l.text.len())
+        }
+    }
+    let body: u64 = 24
+    let most: u64 = 0
+    for k in weight.keys_view() {
+        let w = weight.lookup(k) ?? 0
+        // On a tie the smaller size is the body.
+        if w > most || w == most && k < body {
+            most = w
+            body = k
+        }
+    }
+    let size = body.to_f64() / 2.0
+    let sizes: Vec<u64> = []
+    for k in weight.keys_view() {
+        if k.to_f64() / 2.0 >= size * 1.12 { sizes.push(k) }
+    }
+    sizes.sort()
+    sizes.reverse()
+    let headings: Vec<f64> = []
+    for k in sizes {
+        let s = k.to_f64() / 2.0
+        // Sizes within a few percent are one level that was rounded differently.
+        if headings.len() > 0 && s > headings[headings.len() - 1] * 0.94 { continue }
+        headings.push(s)
+    }
+    // Baseline distances in twentieths of an em, up to 3 em.
+    let gaps: Vec<u64> = Vec.filled(61, 0)
+    let widths: Vec<f64> = []
+    for lines in pages {
+        for i in 0..lines.len() {
+            let l = lines[i]
+            if half_points(l.size) != body { continue }
+            widths.push(l.x1 - l.x0)
+            if i == 0 { continue }
+            let p = lines[i - 1]
+            if p.turn != l.turn || half_points(p.size) != body { continue }
+            let em = (p.y - l.y) / size
+            if em >= 0.8 && em <= 3.0 { gaps[(em * 20.0).to_u64()] += 1 }
+        }
+    }
+    let top: u64 = 0
+    for g in gaps { top = std.num.max(top, g) }
+    let leading: f64 = 1.2
+    if top > 0 {
+        // The tightest common distance: a page of one-line paragraphs also has a common wide one.
+        for i in 0..gaps.len() {
+            if gaps[i] * 4 >= top {
+                leading = (i + 1).to_f64() / 20.0
+                break
+            }
+        }
+    }
+    widths.sort_by { a, b => order(a, b) }
+    let measure = if widths.is_empty() { 0.0 } else { widths[widths.len() * 8 / 10] }
+    Style { body: size, headings, leading, measure }
+}
+
+/// Whether line `i` starts a new block after the one before it, both being ordinary text.
+priv fn breaks(st: Style, lines: Vec<Line>, i: u64) -> bool {
+    let a = lines[i - 1]
+    let b = lines[i]
+    if a.turn != b.turn || a.mono != b.mono { return true }
+    let big = std.f64.max(a.size, b.size)
+    if (a.size - b.size).abs() > big * 0.12 { return true }
+    let drop = (a.y - b.y) / big
+    // Upward means a new column. The sentence may continue there.
+    if drop <= 0.0 { return ends_sentence(a.text) }
+    if drop > st.leading * 1.25 + 0.05 && !loosely_set(lines, i, drop) { return true }
+    if splits_word(a.text, b.text) { return false }
+    let width = a.x1 - a.x0
+    let short = width < st.measure * 0.75
+    if short && drop > 1.6 { return true }
+    if short && ends_sentence(a.text) { return true }
+    // A bold run-in line over regular text is a label, not the start of the sentence.
+    if short && a.bold && !b.bold { return true }
+    // The line was ended on purpose if the next word would have fitted on it.
+    if right_edge(st, lines, i) - a.x1 > first_word(b) + big * 1.5 { return true }
+    let indent = (b.x0 - a.x0) / big
+    if indent < -0.8 {
+        // Back to the left: normal after an indented first line, but not in the middle of a block.
+        if ends_sentence(a.text) || i >= 2 && (lines[i - 2].x0 - a.x0).abs() < big * 0.1 && lines[i - 2].turn == a.turn { return true }
+    }
+    indent > 0.8 && indent < 5.0 && ends_sentence(a.text)
+}
+
+/// The width of a line's first word, to the nearest guess its average character width allows.
+priv fn first_word(l: Line) -> f64 {
+    let b: [u8] = l.text
+    if b.is_empty() { return 0.0 }
+    std.bytes.find_byte(b, 0, b.len(), ' ').to_f64() / b.len().to_f64() * (l.x1 - l.x0)
+}
+
+/// Whether the wide gap above line `i` is just this passage's own line spacing: a neighbouring gap
+/// matches it, and the line above is full.
+priv fn loosely_set(lines: Vec<Line>, i: u64, drop: f64) -> bool {
+    let a = lines[i - 1]
+    let b = lines[i]
+    if drop > 2.6 || ends_sentence(a.text) || a.x1 - a.x0 < a.size * 10.0 { return false }
+    let edge = std.f64.max(a.x1, b.x1)
+    let even = false
+    if i >= 2 {
+        let p = lines[i - 2]
+        if ((p.y - a.y) / a.size - drop).abs() < drop * 0.07 {
+            even = true
+            edge = std.f64.max(edge, p.x1)
+        }
+    }
+    if i + 1 < lines.len() {
+        let q = lines[i + 1]
+        if ((b.y - q.y) / b.size - drop).abs() < drop * 0.07 {
+            even = true
+            edge = std.f64.max(edge, q.x1)
+        }
+    }
+    even && edge - a.x1 <= first_word(b) + a.size * 1.5
+}
+
+/// How far right the lines around `i` reach, looking a few lines each way within the same block.
+priv fn right_edge(st: Style, lines: Vec<Line>, i: u64) -> f64 {
+    let edge = lines[i - 1].x1
+    let j = i - 1
+    while j > 0 && i - j < 8 && adjacent(st, lines[j - 1], lines[j]) {
+        j -= 1
+        edge = std.f64.max(edge, lines[j].x1)
+    }
+    // Text beside a picture is narrow and then widens. A long line level with those above it is full.
+    let a = lines[i - 1]
+    if j < i - 1 && a.x1 - a.x0 > a.size * 15.0 && edge - a.x1 < (a.x1 - a.x0) * 0.15 { return edge }
+    edge = std.f64.max(edge, lines[i].x1)
+    j = i
+    while j + 1 < lines.len() && j - i < 4 && adjacent(st, lines[j], lines[j + 1]) {
+        j += 1
+        edge = std.f64.max(edge, lines[j].x1)
+    }
+    edge
+}
+
+priv fn adjacent(st: Style, a: Line, b: Line) -> bool {
+    let drop = (a.y - b.y) / b.size
+    a.turn == b.turn && !a.mono && !b.mono && (a.size - b.size).abs() < b.size * 0.12 && drop > 0.0 && drop <= st.leading * 1.25 + 0.05
+}
+
+priv fn ends_sentence(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    let c = b[b.len() - 1]
+    c == '.' || c == ':' || c == '!' || c == '?' || c == ';'
+}
+
+/// Plain text: one output line per visual line, with a blank line between blocks.
+pub fn to_text(lines: Vec<Line>, st: Style) -> str {
+    let out: Vec<u8> = []
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push('\n')
+            let a = lines[i - 1]
+            let drop = (a.y - lines[i].y) / std.f64.max(a.size, lines[i].size)
+            if a.turn != lines[i].turn || drop <= 0.0 || drop > std.f64.max(st.leading, 1.2) * 1.25 + 0.05 { out.push('\n') }
+        }
+        if lines[i].mono {
+            let left = mono_left(lines, i)
+            push_indent(lines[i], left, mut out)
+        }
+        out.push_str(lines[i].text)
+    }
+    if out.len() > 0 { out.push('\n') }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The leftmost edge of the monospaced block around line `i`.
+priv fn mono_left(lines: Vec<Line>, i: u64) -> f64 {
+    let left = lines[i].x0
+    let j = i
+    let steps: u64 = 0
+    while j > 0 && lines[j - 1].mono && steps < 200 {
+        j -= 1
+        steps += 1
+        left = std.f64.min(left, lines[j].x0)
+    }
+    j = i + 1
+    while j < lines.len() && lines[j].mono && steps < 400 {
+        left = std.f64.min(left, lines[j].x0)
+        j += 1
+        steps += 1
+    }
+    left
+}
+
+priv fn push_indent(l: Line, left: f64, mut out: Vec<u8>) {
+    let cells = std.f64.min(((l.x0 - left) / (l.size * 0.6)).round(), 120.0).to_u64()
+    for _ in 0..cells { out.push(' ') }
+}
+
+/// The heading level of `l`, or 0 for ordinary text.
+priv fn heading_level(st: Style, l: Line) -> u64 {
+    if l.mono || l.text.len() > 200 || !has_letter(l.text) { return 0 }
+    if l.size < st.body * 1.12 { return 0 }
+    for i in 0..st.headings.len() {
+        if l.size > st.headings[i] * 0.94 { return std.num.min(i + 1, MAX_LEVELS) }
+    }
+    0
+}
+
+/// A short bold line alone in its block, in body size: how man pages and Word documents mark sections.
+priv fn bold_heading(st: Style, lines: Vec<Line>, i: u64) -> bool {
+    let l = lines[i]
+    if !l.bold || l.mono || l.columns || l.text.len() > 80 || !has_letter(l.text) || l.size < st.body * 0.95 { return false }
+    let question = l.text.ends_with("?") || l.text.ends_with("!")
+    if ends_sentence(l.text) && !question || l.text.ends_with(",") || bullet_len(l.text) > 0 { return false }
+    // A bold "-x" or "--long" is an option being described.
+    if l.text.starts_with("-") || l.text.starts_with("\u{2212}") { return false }
+    if i > 0 && !breaks(st, lines, i) { return false }
+    i + 1 < lines.len() && !lines[i + 1].bold
+}
+
+priv fn has_letter(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 128 { return true }
+    }
+    false
+}
+
+/// How many bytes of bullet and space start `s`; 0 if it is not a bullet item.
+priv fn bullet_len(s: str) -> u64 {
+    let first: [u8] = s
+    // Nearly every line starts with an ordinary character.
+    if first.is_empty() || first[0] < 0x80 && first[0] != '-' && first[0] != '*' { return 0 }
+    for mark in ["\u{2022}", "\u{25E6}", "\u{2023}", "\u{25AA}", "\u{25CF}", "\u{25CB}", "\u{25A0}", "\u{2043}", "\u{2219}", "\u{00B7}", "\u{F0B7}", "-", "*", "\u{2013}"] {
+        if s.starts_with(mark) {
+            let b: [u8] = s
+            let k = mark.len()
+            // "-5" and "*args" are text; an exotic bullet needs no space after it.
+            if k < b.len() && (b[k] == ' ' || k > 1 && mark != "\u{2013}") {
+                while k < b.len() && b[k] == ' ' { k += 1 }
+                return k
+            }
+        }
+    }
+    0
+}
+
+/// Whether `s` starts like "12. " or "3) ".
+priv fn is_numbered(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && is_digit(b[i]) { i += 1 }
+    i > 0 && i <= 3 && i + 1 < b.len() && (b[i] == '.' || b[i] == ')') && b[i + 1] == ' '
+}
+
+/// Whether `s` is only a page number, such as "12" or "- 12 -".
+priv fn is_folio(s: str) -> bool {
+    let b: [u8] = s
+    let digits: u64 = 0
+    for c in b {
+        if is_digit(c) { digits += 1 } else if c != '-' && c != ' ' { return false }
+    }
+    digits > 0 && digits <= 4
+}
+
+/// The page without a bare page number at its top or bottom, which only interrupts the text.
+pub fn drop_folios(move lines: Vec<Line>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = lines.len()
+    for i in 0..n {
+        if n > 1 && (i == 0 || i + 1 == n) && is_folio(lines[i].text) { continue }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+/// Markdown for one page.
+pub fn to_markdown(lines: Vec<Line>, st: Style) -> str {
+    let out: Vec<u8> = []
+    let n = lines.len()
+    let i: u64 = 0
+    let was_item = false
+    while i < n {
+        let l = lines[i]
+        let level = heading_level(st, l)
+        let same = level > 0
+        if level == 0 && bold_heading(st, lines, i) { level = std.num.clamp(st.headings.len(), 1, MAX_LEVELS) + 1 }
+        if level > 0 {
+            gap(mut out, false)
+            for _ in 0..level { out.push('#') }
+            out.push(' ')
+            out.push_str(l.text)
+            i += 1
+            // A long title wraps onto more lines of the same size.
+            while same && i < n && heading_level(st, lines[i]) == level && (lines[i].size - l.size).abs() < l.size * 0.03 {
+                let drop = (lines[i - 1].y - lines[i].y) / l.size
+                if lines[i].turn != l.turn || drop <= 0.0 || drop > 1.5 { break }
+                out.push(' ')
+                out.push_str(lines[i].text)
+                i += 1
+            }
+            was_item = false
+            continue
+        }
+        if l.mono && is_code(lines, i) {
+            gap(mut out, false)
+            out.push_str("```\n")
+            let left = mono_left(lines, i)
+            let first = i
+            while i < n && lines[i].mono && heading_level(st, lines[i]) == 0 {
+                if i > first {
+                    let drop = (lines[i - 1].y - lines[i].y) / lines[i].size
+                    if drop > 1.9 && drop < 8.0 { out.push('\n') }
+                }
+                push_indent(lines[i], left, mut out)
+                out.push_str(lines[i].text)
+                out.push('\n')
+                i += 1
+            }
+            out.push_str("```")
+            was_item = false
+            continue
+        }
+        let mark = bullet_len(l.text)
+        let item = mark > 0 || is_numbered(l.text)
+        gap(mut out, item && was_item)
+        if mark > 0 {
+            out.push_str("- ")
+            let t: [u8] = l.text
+            out.push_bytes(t[mark..])
+        } else {
+            push_escaped(l.text, item, mut out)
+        }
+        i += 1
+        while i < n {
+            let next = lines[i]
+            if next.mono && is_code(lines, i) { break }
+            if heading_level(st, next) > 0 || bullet_len(next.text) > 0 || is_numbered(next.text) { break }
+            // The body of an item hangs to the right of its bullet; that is not a paragraph indent.
+            if breaks(st, lines, i) && !(item && hangs(st, l, lines[i - 1], next)) { break }
+            if bold_heading(st, lines, i) { break }
+            join(mut out, next.text)
+            i += 1
+        }
+        was_item = item
+    }
+    if out.len() > 0 { out.push('\n') }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `next` continues list item `first`: indented past it and no further down than a normal line.
+priv fn hangs(st: Style, first: Line, last: Line, next: Line) -> bool {
+    let drop = (last.y - next.y) / first.size
+    // Only the step from the bullet line to the body looks like an indent.
+    last.y == first.y && next.turn == first.turn && next.mono == last.mono && next.x0 > first.x0 + first.size * 0.4 && drop > 0.0 && drop <= st.leading * 1.25 + 0.05 && (next.size - first.size).abs() < first.size * 0.12
+}
+
+/// A monospaced line is a listing unless it stands alone and is only words: then it is a term being named.
+priv fn is_code(lines: Vec<Line>, i: u64) -> bool {
+    if !lines[i].mono { return false }
+    if i > 0 && lines[i - 1].mono { return true }
+    if i + 1 < lines.len() && lines[i + 1].mono { return true }
+    let b: [u8] = lines[i].text
+    for c in b {
+        if !(is_lower(c) || c >= 'A' && c <= 'Z' || c == ' ') { return true }
+    }
+    false
+}
+
+/// Separates blocks: a blank line, or only a line break between items of one list.
+priv fn gap(mut out: Vec<u8>, tight: bool) {
+    if out.is_empty() { return }
+    out.push('\n')
+    if !tight { out.push('\n') }
+}
+
+/// Adds a wrapped line to a paragraph, closing up words hyphenated at the break.
+priv fn join(mut out: Vec<u8>, next: str) {
+    if splits_word(out, next) {
+        out.truncate(out.len() - 1)
+    } else {
+        out.push(' ')
+    }
+    out.push_str(next)
+}
+
+/// Whether a word is hyphenated across the end of `a` and the start of `b`.
+priv fn splits_word(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    n >= 2 && b.len() > 0 && a[n - 1] == '-' && is_lower(a[n - 2]) && is_lower(b[0])
+}
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 128 }
+
+/// Escapes a character that would turn the paragraph into a heading, quote, list or fence.
+priv fn push_escaped(s: str, item: bool, mut out: Vec<u8>) {
+    let b: [u8] = s
+    if !item && b.len() > 0 {
+        let c = b[0]
+        if c == '#' || c == '>' || s.starts_with("```") || s.starts_with("---") || c == '+' && b.len() > 1 && b[1] == ' ' { out.push('\\') }
+    }
+    out.push_str(s)
+}

@@ -1,0 +1,90 @@
+/// Text and JSON renderings shared by the command line and the MCP tools.
+namespace render
+
+/// Appends `s` as a JSON string.
+pub fn push_json(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn json_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    push_json(mut out, key)
+    out.push_byte(':')
+    // An absent field is null, not a made-up empty string.
+    if value.is_empty() { out.push_str("null") } else { push_json(mut out, value) }
+    out.push_byte(',')
+}
+
+pub fn info_json(i: reader.Info, file: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_field(mut out, "file", file)
+    json_field(mut out, "title", i.title)
+    json_field(mut out, "author", i.author)
+    json_field(mut out, "subject", i.subject)
+    json_field(mut out, "keywords", i.keywords)
+    json_field(mut out, "creator", i.creator)
+    json_field(mut out, "producer", i.producer)
+    json_field(mut out, "creation_date", i.created)
+    json_field(mut out, "modification_date", i.modified)
+    json_field(mut out, "pdf_version", i.version)
+    out.push_str("\"pages\":")
+    out.push_u64(i.pages)
+    out.push_str(",\"file_size\":")
+    out.push_u64(i.bytes)
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn info_text(i: reader.Info, file: str) -> str {
+    let out = ""
+    let rows: Vec<(str, str)> = [
+        ("File", file.clone()),
+        ("Title", i.title.clone()),
+        ("Author", i.author.clone()),
+        ("Subject", i.subject.clone()),
+        ("Keywords", i.keywords.clone()),
+        ("Creator", i.creator.clone()),
+        ("Producer", i.producer.clone()),
+        ("Created", i.created.clone()),
+        ("Modified", i.modified.clone()),
+        ("PDF version", i.version.clone()),
+        ("Pages", "${i.pages}"),
+        ("File size", "${i.bytes} bytes"),
+    ]
+    for r in rows {
+        if r.1.is_empty() { continue }
+        out.push(r.0)
+        out.push(":")
+        for _ in r.0.len()..12 { out.push(" ") }
+        out.push(r.1)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn found_json(f: reader.Found, query: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"query\":")
+    push_json(mut out, query)
+    out.push_str(",\"total\":")
+    out.push_u64(f.total)
+    out.push_str(",\"matches\":[")
+    for i in 0..f.hits.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"page\":")
+        out.push_u64(f.hits[i].page)
+        out.push_str(",\"snippet\":")
+        push_json(mut out, f.hits[i].snippet)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn found_text(f: reader.Found, query: str) -> str {
+    if f.total == 0 { return "no matches for \"$query\"\n" }
+    let out: Vec<u8> = []
+    for h in f.hits { out.push_str("p.${h.page}: ${h.snippet}\n") }
+    if f.total > f.hits.len() { out.push_str("(${f.total} matches; showing the first ${f.hits.len()})\n") }
+    std.text.from_utf8_lossy(out)
+}

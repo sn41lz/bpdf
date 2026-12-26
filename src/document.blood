@@ -1,0 +1,474 @@
+/// A loaded document: the cross-reference map, lazy object lookup, and the page tree.
+namespace pdf
+
+/// Object numbers above this are refused (ISO 32000 annex C gives 8,388,607).
+const MAX_OBJECTS: u64 = 8_388_608
+const MAX_PAGES: u64 = 1_000_000
+
+@derive(Copy, Eq)
+pub enum Slot {
+    Unknown
+    Free
+    /// A byte offset in the file.
+    Offset { at: u64 }
+    /// The `index`th object inside object stream `stream`.
+    Packed { stream: u64, index: u64 }
+}
+
+/// A decompressed object stream and where each of its objects starts.
+struct ObjStream {
+    data: Vec<u8>
+    nums: Vec<u64>
+    offsets: Vec<u64>
+}
+
+pub struct Doc {
+    pub data: Vec<u8>
+    pub slots: Vec<Slot>
+    pub trailer: Dict
+    streams: Map<u64, ObjStream>
+    rebuilt: bool
+}
+
+pub struct Page {
+    pub contents: Obj
+    pub resources: Obj
+    /// Clockwise degrees: 0, 90, 180 or 270.
+    pub rotate: u64
+}
+
+/// Opens a PDF, falling back to a full scan when its cross-reference data is damaged.
+pub fn Doc.open(move data: Vec<u8>) -> Doc fails { Error } {
+    let head = std.num.min(data.len(), 1024)
+    let start = std.bytes.find(data, 0, head, "%PDF-")
+    if start >= head { fail Error.NotPdf }
+    // Offsets count from the header, so drop anything a mail gateway put in front of it.
+    if start > 0 { data.consume(start) }
+    let doc = Doc { data: move data, slots: [], trailer: Dict.new(), streams: Map.new(), rebuilt: false }
+    let ok = (try load_xref(mut doc)).is_ok()
+    if !ok || !has_catalog(mut doc) { rebuild(mut doc) }
+    if doc.trailer.has("Encrypt") { fail Error.Encrypted }
+    doc
+}
+
+priv fn has_catalog(mut doc: Doc) -> bool {
+    let root = doc.resolve(doc.trailer.at("Root")).to_dict()
+    root.has("Pages")
+}
+
+priv fn set_slot(mut doc: Doc, num: u64, slot: Slot, replace: bool) {
+    if num >= MAX_OBJECTS { return }
+    while doc.slots.len() <= num { doc.slots.push(.Unknown) }
+    if replace || doc.slots[num] is .Unknown { doc.slots[num] = slot }
+}
+
+/// Adds the entries of an older trailer without overriding newer ones.
+priv fn merge_trailer(mut doc: Doc, d: Dict) {
+    for i in 0..d.keys.len() {
+        if !doc.trailer.has(d.keys[i]) {
+            doc.trailer.keys.push(d.keys[i].clone())
+            doc.trailer.vals.push(d.vals[i].clone())
+        }
+    }
+}
+
+/// Follows `startxref` and every /Prev and /XRefStm section, newest first.
+priv fn load_xref(mut doc: Doc) fails { Error } {
+    let n = doc.data.len()
+    let .Some(mark) = std.bytes.rfind(doc.data, "startxref") else {
+        fail Error.Malformed { what: "no startxref", at: n }
+    }
+    let at = mark + 9
+    let .Some(first) = read_uint(doc.data, mut at) else { fail Error.Malformed { what: "bad startxref", at } }
+    let queue: Vec<u64> = [first]
+    let seen: Set<u64> = Set.new()
+    while (try queue.pop()).ok() is .Some(off) {
+        if seen.contains(off) { continue }
+        seen.insert(off)
+        if off >= n { fail Error.Malformed { what: "cross-reference offset past end of file", at: off } }
+        let p = off
+        skip_ws(doc.data, mut p)
+        let section = if eat(doc.data, mut p, "xref") { read_table(mut doc, p)? } else { read_xref_stream(mut doc, off)? }
+        // A hybrid file's stream outranks its older sections, so it is read before /Prev.
+        if section.at("Prev").uint() is .Some(prev) { queue.push(prev) }
+        if section.at("XRefStm").uint() is .Some(hybrid) { queue.push(hybrid) }
+        merge_trailer(mut doc, section)
+    }
+}
+
+/// Reads a classic table; `from` is just past the `xref` keyword. Returns its trailer.
+priv fn read_table(mut doc: Doc, from: u64) -> Dict fails { Error } {
+    let at = from
+    while true {
+        skip_ws(doc.data, mut at)
+        if eat(doc.data, mut at, "trailer") { break }
+        let .Some(start) = read_uint(doc.data, mut at) else { fail Error.Malformed { what: "bad xref subsection", at } }
+        let .Some(count) = read_uint(doc.data, mut at) else { fail Error.Malformed { what: "bad xref subsection", at } }
+        for i in 0..count {
+            let .Some(off) = read_uint(doc.data, mut at) else { fail Error.Malformed { what: "bad xref entry", at } }
+            let .Some(_) = read_uint(doc.data, mut at) else { fail Error.Malformed { what: "bad xref entry", at } }
+            skip_ws(doc.data, mut at)
+            if at >= doc.data.len() { fail Error.Malformed { what: "truncated xref table", at } }
+            let used = doc.data[at] == 'n'
+            at += 1
+            set_slot(mut doc, start + i, if used { .Offset(off) } else { .Free }, false)
+        }
+    }
+    parse_obj(doc.data, mut at, 0)?.to_dict()
+}
+
+/// Reads a PDF 1.5 cross-reference stream. Returns its dictionary, which doubles as the trailer.
+priv fn read_xref_stream(mut doc: Doc, off: u64) -> Dict fails { Error } {
+    let ind = read_indirect(doc.data, off)?
+    let dict = ind.obj.to_dict()
+    let .Stream { at, .. } = ind.obj else { fail Error.Malformed { what: "expected a cross-reference stream", at: off } }
+    if !dict.has("W") { fail Error.Malformed { what: "cross-reference stream has no /W", at: off } }
+    let data = doc.stream_data(dict, at)
+    let w: [u64; 3] = [0, 0, 0]
+    if dict.at("W") is .Arr(items) {
+        for i in 0..std.num.min(items.len(), 3) { w[i] = std.num.min(items[i].uint() ?? 0, 8) }
+    }
+    let size = w[0] + w[1] + w[2]
+    if size == 0 { fail Error.Malformed { what: "empty /W in cross-reference stream", at: off } }
+    let ranges: Vec<u64> = []
+    if dict.at("Index") is .Arr(items) {
+        for it in items { ranges.push(it.uint() ?? 0) }
+    } else {
+        ranges.push(0)
+        ranges.push(dict.at("Size").uint() ?? 0)
+    }
+    let p: u64 = 0
+    let r: u64 = 0
+    while r + 1 < ranges.len() {
+        let i: u64 = 0
+        while i < ranges[r + 1] && p + size <= data.len() {
+            let kind = if w[0] == 0 { 1 } else { be_field(data, p, w[0]) }
+            let a = be_field(data, p + w[0], w[1])
+            let b = be_field(data, p + w[0] + w[1], w[2])
+            p += size
+            let slot: Slot = if kind == 1 {
+                .Offset(a)
+            } else if kind == 2 {
+                .Packed { stream: a, index: b }
+            } else {
+                .Free
+            }
+            if ranges[r] < MAX_OBJECTS { set_slot(mut doc, ranges[r] + i, slot, false) }
+            i += 1
+        }
+        r += 2
+    }
+    dict
+}
+
+priv fn be_field(d: [u8], at: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..width { v = (v << 8) | d[at + i].to_u64() }
+    v
+}
+
+/// Rebuilds the object map by scanning the whole file for `n g obj`.
+priv fn rebuild(mut doc: Doc) {
+    if doc.rebuilt { return }
+    doc.rebuilt = true
+    doc.slots.clear()
+    doc.streams = Map.new()
+    let old = std.mem.replace(mut doc.trailer, Dict.new())
+    let n = doc.data.len()
+    let from: u64 = 0
+    let packed: Vec<u64> = []
+    let catalog: Option<u64> = .None
+    while from < n {
+        let hit = std.bytes.find(doc.data, from, n, "obj")
+        if hit >= n { break }
+        from = hit + 3
+        let .Some(at) = header_start(doc.data, hit) else { continue }
+        let p = at
+        let num = read_uint(doc.data, mut p) ?? MAX_OBJECTS
+        set_slot(mut doc, num, .Offset(at), true)
+        let ind = (try read_indirect(doc.data, at)).ok()
+        if ind is .Some(found) {
+            let dict = found.obj.to_dict()
+            if dict.is_name("Type", "Catalog") { catalog = .Some(num) }
+            if dict.is_name("Type", "ObjStm") { packed.push(num) }
+            if dict.is_name("Type", "XRef") {
+                // The newest trailer comes last in the file, so it goes in front.
+                let older = std.mem.replace(mut doc.trailer, dict.clone())
+                merge_trailer(mut doc, older)
+            }
+        }
+    }
+    from = 0
+    while from < n {
+        let hit = std.bytes.find(doc.data, from, n, "trailer")
+        if hit >= n { break }
+        from = hit + 7
+        let p = from
+        if (try parse_obj(doc.data, mut p, 0)).ok() is .Some(t) {
+            let older = std.mem.replace(mut doc.trailer, t.to_dict())
+            merge_trailer(mut doc, older)
+        }
+    }
+    for s in packed {
+        let nums = match doc.object_stream(s) {
+            .Some(os) => os.nums.clone(),
+            .None => [],
+        }
+        for i in 0..nums.len() {
+            set_slot(mut doc, nums[i], .Packed { stream: s, index: i }, false)
+        }
+    }
+    merge_trailer(mut doc, old)
+    if !has_catalog(mut doc) {
+        if catalog is .None {
+            for num in 0..doc.slots.len() {
+                if doc.slots[num] is .Packed { .. } {
+                    if doc.object(num).to_dict().is_name("Type", "Catalog") { catalog = .Some(num) }
+                }
+            }
+        }
+        if catalog is .Some(num) {
+            let fixed = Dict { keys: ["Root"], vals: [.Ref { num, gen: 0 }] }
+            let rest = std.mem.replace(mut doc.trailer, fixed)
+            merge_trailer(mut doc, rest)
+        }
+    }
+}
+
+/// Where the `n g ` in front of the `obj` at `hit` starts.
+priv fn header_start(d: [u8], hit: u64) -> Option<u64> {
+    let i = hit
+    for _ in 0..2 {
+        let spaces: u64 = 0
+        while i > 0 && is_ws(d[i - 1]) {
+            i -= 1
+            spaces += 1
+        }
+        if spaces == 0 { return .None }
+        let end = i
+        while i > 0 && is_digit(d[i - 1]) { i -= 1 }
+        if i == end { return .None }
+    }
+    .Some(i)
+}
+
+/// The object numbered `num`, or null if it is missing or unreadable.
+pub fn Doc.object(mut doc: Doc, num: u64) -> Obj {
+    if num >= doc.slots.len() { return .Null }
+    match doc.slots[num] {
+        .Offset(at) => {
+            let found = (try read_indirect(doc.data, at)).ok()
+            if found is .Some(ind) {
+                if ind.num == num { return ind.obj.clone() }
+            }
+            // The table points somewhere wrong, so none of it can be trusted.
+            if doc.rebuilt { return .Null }
+            rebuild(mut doc)
+            doc.object(num)
+        }
+        .Packed { stream, index } => match doc.object_stream(stream) {
+            .Some(os) => {
+                let i = index
+                if i >= os.nums.len() || os.nums[i] != num {
+                    i = 0
+                    while i < os.nums.len() && os.nums[i] != num { i += 1 }
+                    if i == os.nums.len() { return .Null }
+                }
+                let at = os.offsets[i]
+                (try parse_obj(os.data, mut at, 0)).ok() ?? .Null
+            }
+            .None => .Null,
+        },
+        _ => .Null,
+    }
+}
+
+/// Decompresses object stream `num` once and keeps it.
+priv fn Doc.object_stream(mut doc: Doc, num: u64) -> Option<view ObjStream> {
+    if !doc.streams.contains(num) {
+        // An object stream must itself sit at a plain offset; anything else could recurse forever.
+        if num >= doc.slots.len() { return .None }
+        let .Offset(at) = doc.slots[num] else { return .None }
+        let .Some(ind) = (try read_indirect(doc.data, at)).ok() else { return .None }
+        let .Stream { dict, at: body } = ind.obj else { return .None }
+        let data = doc.stream_data(dict, body)
+        let count = dict.at("N").uint() ?? 0
+        let first = dict.at("First").uint() ?? 0
+        let nums: Vec<u64> = []
+        let offsets: Vec<u64> = []
+        let p: u64 = 0
+        for _ in 0..count {
+            let .Some(id) = read_uint(data, mut p) else { break }
+            let .Some(off) = read_uint(data, mut p) else { break }
+            nums.push(id)
+            offsets.push(std.num.min(first, data.len()) + std.num.min(off, data.len()))
+        }
+        doc.streams.insert(num, ObjStream { data, nums, offsets })
+    }
+    doc.streams.get_view(num)
+}
+
+/// Follows references until something that is not a reference.
+pub fn Doc.resolve(mut doc: Doc, move o: Obj) -> Obj {
+    let cur = move o
+    for _ in 0..16 {
+        let .Ref { num, .. } = cur else { return cur }
+        cur = doc.object(num)
+    }
+    .Null
+}
+
+/// `key` of `d`, resolved.
+pub fn Doc.get(mut doc: Doc, d: Dict, key: str) -> Obj { doc.resolve(d.at(key)) }
+
+/// The raw bytes of a stream whose data starts at `at`, trusting /Length only if `endstream` follows.
+priv fn Doc.raw_range(mut doc: Doc, dict: Dict, at: u64) -> (u64, u64) {
+    let n = doc.data.len()
+    if at >= n { return (n, n) }
+    // While the table itself is being read, an indirect /Length has nothing to resolve against.
+    let len = match dict.at("Length") {
+        .Ref { num, .. } => {
+            let direct: Option<u64> = .None
+            if num < doc.slots.len() {
+                if doc.slots[num] is .Offset(off) {
+                    if (try read_indirect(doc.data, off)).ok() is .Some(ind) {
+                        if ind.num == num { direct = ind.obj.uint() }
+                    }
+                }
+            }
+            direct
+        }
+        o => o.uint(),
+    }
+    if len is .Some(v) {
+        if v <= n - at {
+            let p = at + v
+            skip_ws(doc.data, mut p)
+            if eat(doc.data, mut p, "endstream") || eat(doc.data, mut p, "endobj") { return (at, at + v) }
+        }
+    }
+    let end = std.bytes.find(doc.data, at, n, "endstream")
+    if end > at && doc.data[end - 1] == '\n' { end -= 1 }
+    if end > at && doc.data[end - 1] == '\r' { end -= 1 }
+    (at, end)
+}
+
+/// The decoded bytes of a stream. Image codecs yield nothing, since there is no text in them.
+pub fn Doc.stream_data(mut doc: Doc, dict: Dict, at: u64) -> Vec<u8> {
+    let (from, to) = doc.raw_range(dict, at)
+    let filters: Vec<str> = []
+    match doc.either(dict, "Filter", "F") {
+        .Name(n) => filters.push(n.clone()),
+        .Arr(items) => for it in items {
+            if doc.resolve(it.clone()) is .Name(n) { filters.push(n.clone()) }
+        },
+        _ => {}
+    }
+    let parms: Vec<Dict> = []
+    match doc.either(dict, "DecodeParms", "DP") {
+        .Dict(d) => parms.push(d.clone()),
+        .Arr(items) => for it in items { parms.push(doc.resolve(it.clone()).to_dict()) },
+        _ => {}
+    }
+    if filters.is_empty() { return doc.data.slice(from, to) }
+    let cur: Vec<u8> = []
+    for i in 0..filters.len() {
+        let p = if i < parms.len() { parms[i].clone() } else { Dict.new() }
+        let src: [u8] = if i == 0 { doc.data.view_of()[from..to] } else { cur.view_of() }
+        let name = filters[i]
+        let next = if name == "FlateDecode" || name == "Fl" {
+            unpredict(flate(src), p)
+        } else if name == "LZWDecode" || name == "LZW" {
+            unpredict(lzw(src, std.num.min(p.at("EarlyChange").uint() ?? 1, 1)), p)
+        } else if name == "ASCIIHexDecode" || name == "AHx" {
+            ascii_hex(src)
+        } else if name == "ASCII85Decode" || name == "A85" {
+            ascii85(src)
+        } else if name == "RunLengthDecode" || name == "RL" {
+            run_length(src)
+        } else {
+            return []
+        }
+        cur = move next
+    }
+    cur
+}
+
+priv fn Doc.either(mut doc: Doc, d: Dict, long: str, short: str) -> Obj {
+    if d.has(long) { doc.get(d, long) } else { doc.get(d, short) }
+}
+
+/// Every page in reading order, with inherited resources and rotation applied.
+pub fn Doc.pages(mut doc: Doc) -> Vec<Page> fails { Error } {
+    let out = collect_pages(mut doc)
+    if out.is_empty() && !doc.rebuilt {
+        rebuild(mut doc)
+        out = collect_pages(mut doc)
+    }
+    if out.is_empty() { fail Error.NoPages }
+    out
+}
+
+/// A page-tree node still to visit, with what it inherits.
+struct Pending {
+    node: Obj
+    resources: Obj
+    rotate: i64
+}
+
+priv fn collect_pages(mut doc: Doc) -> Vec<Page> {
+    let out: Vec<Page> = []
+    let root = doc.resolve(doc.trailer.at("Root")).to_dict()
+    let stack: Vec<Pending> = [Pending { node: root.at("Pages"), resources: .Null, rotate: 0 }]
+    let seen: Set<u64> = Set.new()
+    while (try stack.pop()).ok() is .Some(next) {
+        if out.len() >= MAX_PAGES { break }
+        if next.node is .Ref { num, .. } {
+            // A node that is its own ancestor would never end.
+            if !seen.insert(num) { continue }
+        }
+        let d = doc.resolve(next.node.clone()).to_dict()
+        if d.keys.is_empty() { continue }
+        let resources = if d.has("Resources") { d.at("Resources") } else { next.resources.clone() }
+        let rotate = match doc.get(d, "Rotate") {
+            .Int(v) => v,
+            _ => next.rotate,
+        }
+        if doc.get(d, "Kids") is .Arr(kids) {
+            if !d.is_name("Type", "Page") {
+                let i = kids.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(Pending { node: kids[i].clone(), resources: resources.clone(), rotate })
+                }
+                continue
+            }
+        }
+        let turn = ((rotate % 360 + 360) % 360).to_u64() / 90 * 90
+        out.push(Page { contents: d.at("Contents"), resources, rotate: turn })
+    }
+    out
+}
+
+/// The page's content, with an array of streams joined by newlines.
+pub fn Doc.page_content(mut doc: Doc, page: Page) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let parts: Vec<Obj> = []
+    match doc.resolve(page.contents.clone()) {
+        .Arr(items) => for it in items { parts.push(it.clone()) },
+        o => parts.push(o.clone()),
+    }
+    for part in parts {
+        if doc.resolve(part.clone()) is .Stream { dict, at } {
+            let data = doc.stream_data(dict, at)
+            if out.is_empty() {
+                out = move data
+            } else {
+                // Operators never span streams, but a token at the seam must not fuse.
+                out.push('\n')
+                out.append_copy(data)
+            }
+        }
+    }
+    out
+}
